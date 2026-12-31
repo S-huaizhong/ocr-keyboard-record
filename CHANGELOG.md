@@ -2,7 +2,11 @@
 
 本项目版本记录，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格。
 
-## [1.3.1] - 2026-12-18
+## [1.3.1] - 2026-12-31
+
+[GitHub 发布说明](https://github.com/S-huaizhong/ocr-keyboard-record/releases/tag/v1.3.1) · [中文指南](./README.zh-CN.md) · [English guide](./README.md)
+
+本次发行包含 1.1.4 之后的区域 OCR、独立设置、文本便签与隐私反馈改进。升级前请保存便签并退出旧实例。安装包保留 Python 源码，首次使用需运行 `setup.bat`。
 
 ### Fixed
 - 修复开始区域 OCR 后托盘右键菜单无法弹出的问题。托盘、OCR 和工具窗口统一使用 Windows 标准坐标类型。
@@ -162,7 +166,7 @@
 - 独立项目结构 + MIT LICENSE + 完整 README
 
 ### Known Issues
-详见 [README.md § 已知问题](./README.md#已知问题-known-issues)：
+以下为当时版本的已知问题，当前情况见[常见问题](./README.zh-CN.md#常见问题)。
 - **屏幕 OCR** 中文/含空格行高亮框会向右累积漂移（RapidOCR 无字符级 bbox + DBNet 吞空格）
 - **输入记录** 无法捕获中文输入法上屏文字，只能拿到拼音 + 选字数字混杂串（内核 hook 无法穿透 TSF/IMM32）
 - 极端宽高比图像可能零检测（DBNet 训练分布限制）

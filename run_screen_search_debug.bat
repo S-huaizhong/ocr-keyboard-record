@@ -1,8 +1,8 @@
 @echo off
 chcp 65001 >nul
 cd /d %~dp0
-echo [screen_search] Debug mode. Hotkey: Ctrl+Alt+F / Ctrl+Alt+X
-echo (Console stays open for tracebacks. Ctrl+C to quit. Admin recommended for global hotkeys.)
+echo [screen_search] Debug mode. Default shortcuts: Ctrl+Shift+F / Ctrl+Alt+X / Ctrl+Alt+N
+echo (Console stays open for tracebacks. Save your notes and quit from the tray menu.)
 echo.
 
 if exist "%~dp0.venv\Scripts\python.exe" (
