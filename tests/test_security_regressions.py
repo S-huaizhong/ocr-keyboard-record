@@ -7,11 +7,61 @@ import queue
 import tempfile
 import time
 import unittest
+import uuid
 from unittest import mock
 
 from PIL import Image
 
 import screen_search
+
+
+class OcrMonitorCaptureTests(unittest.TestCase):
+    def test_ocr_window_uses_absolute_negative_desktop_coordinates(self):
+        win = mock.Mock()
+        win.winfo_id.return_value = 42
+        user32 = mock.Mock()
+        user32.GetAncestor.return_value = 84
+        user32.SetWindowPos.return_value = 1
+        with mock.patch.object(
+            screen_search.ctypes, "windll", mock.Mock(user32=user32)
+        ):
+            screen_search._place_ocr_window(win, -1920, -200, 1920, 1080)
+
+        win.geometry.assert_called_once_with("1920x1080+0+0")
+        user32.SetWindowPos.assert_called_once_with(
+            84, None, -1920, -200, 1920, 1080, 0x0014
+        )
+
+    def test_capture_uses_cursor_monitor_bounds_even_left_of_primary(self):
+        app = screen_search.ScreenSearchApp.__new__(screen_search.ScreenSearchApp)
+        app.root = mock.Mock()
+        app._busy = False
+        app._close_region_outline = mock.Mock()
+        app._close_region_toast = mock.Mock()
+        image = Image.new("RGB", (1920, 1080))
+
+        with mock.patch.object(screen_search, "_monitor_bounds_at_cursor", return_value=(-1920, 0, 0, 1080)), \
+             mock.patch.object(screen_search.ImageGrab, "grab", return_value=image) as grab, \
+             mock.patch.object(screen_search, "RegionCaptureWindow") as capture:
+            app._start_capture()
+
+        grab.assert_called_once_with(bbox=(-1920, 0, 0, 1080), all_screens=True)
+        self.assertEqual((app.root, image, -1920, 0, 1920, 1080), capture.call_args.args)
+
+    def test_ocr_keeps_the_original_monitor_after_cursor_moves(self):
+        app = screen_search.ScreenSearchApp.__new__(screen_search.ScreenSearchApp)
+        app._region_capture = mock.Mock(vx=-1920, vy=0, vw=1920, vh=1080)
+        app._show_region_outline = mock.Mock()
+        app._begin_region_ocr = mock.Mock()
+        region = (-1700, 100, 400, 200)
+        image = Image.new("RGB", (400, 200))
+        full_image = Image.new("RGB", (1920, 1080))
+
+        app._on_region_ocr(region, image, full_image)
+
+        app._begin_region_ocr.assert_called_once_with(
+            region, image, full_image, (-1920, 0, 1920, 1080)
+        )
 
 
 class NewTextHotkeyTests(unittest.TestCase):
@@ -173,6 +223,9 @@ class SingleInstanceTests(unittest.TestCase):
     def test_second_mutex_acquire_is_rejected(self):
         first = screen_search.SingleInstanceGuard()
         second = screen_search.SingleInstanceGuard()
+        self.assertEqual(first.name, second.name)
+        # Use a real, per-run Windows mutex even when the tray app is running.
+        first.name = second.name = first.name + "_test_" + uuid.uuid4().hex
         try:
             self.assertTrue(first.acquire())
             self.assertFalse(second.acquire())

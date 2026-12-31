@@ -3,8 +3,8 @@
 # Copyright (c) 2026 S.huaizhong & LaoXia(ark-code-latest)
 """
 全局屏幕文本搜索 + 输入记录插件
-- Ctrl+Alt+F : 截取屏幕 → OCR → 覆盖层搜索高亮
-- Ctrl+Alt+X : 打开输入记录（含剪贴板项）
+- Ctrl+Shift+F : 框选屏幕区域 → OCR → 覆盖层搜索高亮
+- Ctrl+Alt+X : 打开输入记录
 - Ctrl+Alt+N : 打开内置轻量文本编辑器
 - 托盘图标   : 左键 OCR；右键菜单可打开输入记录 / 新建文本 / 退出
 
@@ -16,8 +16,10 @@
 - 剪贴板：文本项作为分隔块夹在中间
 """
 
+import codecs
 import ctypes
 import ctypes.wintypes as wt
+import io
 import json
 import os
 import queue
@@ -52,10 +54,12 @@ except Exception as _e_rapid:
 import winocr
 import keyboard
 
-HOTKEY = "ctrl+alt+f"
+HOTKEY = "ctrl+shift+f"
 ESC_HOTKEY = "esc"
-KEYLOG_HOTKEY = "ctrl+alt+x"
+HISTORY_HOTKEY = "ctrl+alt+x"
+KEYLOG_HOTKEY = HISTORY_HOTKEY
 NEW_TEXT_HOTKEY = "ctrl+alt+n"
+APP_VERSION = "1.3.1"
 TEXT_EDITOR_FONT_SIZE = 14
 TEXT_EDITOR_WRAP = "word"
 TEXT_EDITOR_WIDTH = 600
@@ -74,6 +78,8 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 KEYLOG_DIR = os.path.join(_SCRIPT_DIR, "memory", "keylog")
 KEYLOG_FILE = os.path.join(KEYLOG_DIR, "log.jsonl")
 KEYLOG_CONFIG_FILE = os.path.join(KEYLOG_DIR, "config.json")
+EDITOR_STATE_FILE = os.path.join(KEYLOG_DIR, "editor.json")
+APP_CONFIG_FILE = os.path.join(KEYLOG_DIR, "app.json")
 KEYLOG_RETENTION_DAYS_DEFAULT = 3
 KEYLOG_RETENTION_CHOICES = (3, 7, 15)
 
@@ -119,49 +125,113 @@ def _atomic_write_json(path, data):
             pass
         raise
 
+
+DEFAULT_APP_SETTINGS = {
+    "hotkeys": {
+        "ocr": HOTKEY,
+        "history": HISTORY_HOTKEY,
+        "new_text": NEW_TEXT_HOTKEY,
+    },
+    "ocr_engine": "auto",
+}
+
+
+def _normalize_app_settings(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    raw_hotkeys = raw.get("hotkeys")
+    raw_hotkeys = raw_hotkeys if isinstance(raw_hotkeys, dict) else {}
+    hotkeys = {}
+    for name, default in DEFAULT_APP_SETTINGS["hotkeys"].items():
+        # 早期 1.2.0 预览版曾把 Ctrl+Alt+X 写在 settings 字段；
+        # 正式拆分窗口后自动迁移为 history，避免覆盖用户改过的快捷键。
+        legacy_name = "settings" if name == "history" else name
+        value = raw_hotkeys.get(name, raw_hotkeys.get(legacy_name, default))
+        hotkeys[name] = str(value).strip().lower() or default
+    engine = str(raw.get("ocr_engine", "auto")).strip().lower()
+    if engine not in {"auto", "rapid", "winocr"}:
+        engine = "auto"
+    return {"hotkeys": hotkeys, "ocr_engine": engine}
+
+
+def _load_app_settings(path=APP_CONFIG_FILE):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            settings = _normalize_app_settings(json.load(handle))
+    except Exception:
+        settings = _normalize_app_settings({})
+    canonical = {}
+    for name, default in DEFAULT_APP_SETTINGS["hotkeys"].items():
+        try:
+            canonical[name] = _parse_hotkey(settings["hotkeys"][name])[2]
+        except Exception:
+            canonical[name] = default
+    if len(set(canonical.values())) != len(canonical):
+        canonical = dict(DEFAULT_APP_SETTINGS["hotkeys"])
+    settings["hotkeys"] = canonical
+    return settings
+
+
+def _save_app_settings(settings, path=APP_CONFIG_FILE):
+    normalized = _normalize_app_settings(settings)
+    _atomic_write_json(path, normalized)
+    return normalized
+
 _I18N = {
     "zh": {
         # 托盘
-        "tray_tooltip": "屏幕 OCR + 输入记录\n左键: 识别 · 右键: 菜单",
-        "tray_ocr": "识别屏幕 (Ctrl+Alt+F)",
-        "tray_keylog": "输入记录 (Ctrl+Alt+X)",
-        "tray_new_text": "新建文本文档 (Ctrl+Alt+N)",
-        "tray_language": "选择语言",
-        "tray_lang_zh": "中文",
-        "tray_lang_en": "English",
+        "tray_tooltip": "区域 OCR · 左键框选，右键菜单",
+        "tray_ocr": "区域 OCR ({hotkey})",
+        "tray_settings": "设置",
+        "tray_history": "输入记录 ({hotkey})",
+        "tray_new_text": "新建文本文档 ({hotkey})",
         "tray_quit": "退出",
+        "hotkey_register_failed_title": "快捷键注册失败",
+        "hotkey_register_failed": "以下快捷键暂不可用，将每 30 秒重试。{hotkeys}",
+        "settings_title": "设置",
+        "settings_general": "通用与快捷键",
+        "settings_input": "隐私与保留",
+        "settings_autostart": "开机启动",
+        "settings_language": "语言",
+        "settings_ocr_engine": "OCR 引擎",
+        "settings_hotkeys": "快捷键",
+        "settings_hotkey_ocr": "区域 OCR",
+        "settings_hotkey_history": "输入记录",
+        "settings_hotkey_new_text": "新建文本",
+        "settings_apply": "应用更改",
+        "settings_saved": "设置已保存",
+        "region_ocr": "识别文字",
+        "region_copy": "复制图片",
+        "region_close": "关闭",
+        "region_too_small": "区域太小，请重新框选",
+        "region_copy_ok": "图片已复制",
         # 内置文本编辑器
         "text_editor_untitled": "无标题",
         "text_editor_suffix": "文本文档",
         "text_editor_file": "文件",
+        "text_editor_open": "打开…",
         "text_editor_save": "保存",
         "text_editor_save_as": "另存为…",
         "text_editor_close": "关闭",
         "text_editor_chars": "字数: {count}",
         "text_editor_save_error_title": "保存失败",
         "text_editor_save_error": "无法保存文件:\n{err}",
+        "text_editor_open_error_title": "打开失败",
+        "text_editor_open_error": "无法打开文件:\n{err}",
         "text_editor_close_title": "保存更改",
-        "text_editor_close_msg": "文档尚未保存，是否先保存更改？",
+        "text_editor_close_msg": "“{name}”有未保存的更改。是否保存？",
         "text_editor_filetype": "文本文档",
         "text_editor_all_files": "所有文件",
         # 输入记录面板
-        "win_title": "输入记录（Ctrl+Alt+X）  @S.HZ & XIA",
-        "header_title": "键盘输入+剪贴板",
-        "btn_reload": "🔄 刷新",
-        "btn_copy_all": "📋 全选复制",
-        "btn_clear": "🧹 清空",
-        "cb_autostart": "🚀 开机启动(管理员)",
-        "cb_autostart_user": "🚩 开机启动(普通)",
-        "tooltip_autostart_admin": "高权限启动：需 UAC，全功能（含键盘钩子）",
-        "tooltip_autostart_user": "普通启动：无需 UAC，仅 OCR/剪贴板/输入监听，不安装全局钩子层面提升",
-        "cb_keylog": "⌨️ 键盘记录",
-        "cb_clipboard": "📋 剪贴板监听",
-        "cb_uia": "🆎 中文 IME 捕捉",
-        "privacy_hint": "隐私开关：默认全关。仅本机保存，不上传。",
-        "tray_status_prefix": "录制",
-        "tray_status_off": "录制: 全关",
-        "tray_status_on": "录制: {parts}",
-        "label_retention": "保留:",
+        "win_title": "输入记录",
+        "header_title": "输入记录",
+        "btn_reload": "刷新",
+        "btn_copy_all": "全选复制",
+        "btn_clear": "清空",
+        "cb_keylog": "键盘记录",
+        "cb_clipboard": "剪贴板监听",
+        "cb_uia": "中文输入法",
+        "privacy_hint": "记录仅保存在本机，可能包含密码、验证码或私人消息。关闭记录不会删除已有内容。",
+        "label_retention": "保留时间",
         "days_suffix": "天",
         "loading": "加载中…",
         "count_full": "共 {total} 条 · {chars} 字符（已全部加载）",
@@ -172,72 +242,124 @@ _I18N = {
         "toast_uac_fail": "启动 UAC 失败或被拒绝",
         # 确认框
         "dlg_autostart_title": "确认开机自启",
-        "dlg_autostart_msg": "开机自启需要以管理员权限重启本软件，\n确定后会弹 UAC 并完成安装。",
+        "dlg_autostart_msg": "设置管理员启动需要 Windows 授权。是否继续？",
         "btn_cancel": "取消",
-        "btn_confirm_admin": "确定（以管理员重启）",
         "dlg_clear_title": "确认清空",
-        "dlg_clear_msg": "确定要清空当前所有输入记录吗？\n此操作不可恢复。",
+        "dlg_clear_msg": "将永久删除本机的全部输入记录，包括尚未加载的部分。继续吗？",
         # OCR / overlay
-        "ocr_loading": "🔍 正在识别屏幕文本...",
+        "ocr_loading": "正在识别文字…",
         "ocr_screencap_fail": "截屏失败: {err}",
-        "ocr_no_text": "未识别到任何文本",
-        "ocr_timeout": "OCR 超时（>{sec}s），已放弃",
-        "ocr_fail": "OCR 失败: {err}",
-        "overlay_placeholder": "🔍",
-        "overlay_hint": "Enter 下一个 · Shift+Enter 上一个 · 点左侧「选词」进入选词 · Esc 关闭",
-        "overlay_no_match": "0 匹配",
-        "overlay_zero_status": "0/0",
-        "overlay_select_tip": "选词模式：拖拽选择文本 · 再点「退出选词」或按 Esc 退出",
-        "overlay_select_btn_tooltip": "选词模式：直接拖拽选文本",
+        "ocr_no_text": "没有识别到文字，请扩大选区",
+        "ocr_timeout": "识别超过 {sec} 秒，已停止等待",
+        "ocr_fail": "识别失败，请检查引擎或语言包",
+        "overlay_no_match": "无匹配",
         "btn_select": "选词",
-        "btn_select_exit": "退出选词",
-        "btn_rescan": "重新识别",
-        "sel_btn_copy": "📋 复制选中 ({n})",
-        "sel_btn_close": "✖",
+        "btn_select_exit": "返回查找",
+        "btn_rescan": "重新框选",
+        "sel_btn_copy": "复制选中（{n}）",
         "sel_toast_copied": "已复制 {n} 字",
         "sel_toast_empty": "选区内无文字",
-        "startup_line": "[screen_search] 已启动: OCR={ocr} · KeyLog={kl} · NewText={nt}",
+        "startup_line": "[screen_search] 已启动: OCR={ocr} · History={history} · NewText={nt}",
+        "encoding_fallback": "当前编码无法保存部分字符。原文件未更改。是否另存为 UTF-8？",
+        "copy_failed": "剪贴板正忙或不可用，请重试",
+        "copy_empty": "没有可复制的文字",
+        "save_failed": "无法保存设置，请检查文件权限后重试",
+        "privacy_unsaved": "本次已关闭，保存失败，重启后可能恢复。请重试。",
+        "retry": "重试",
+        "read_failed": "记录读取失败，请检查文件权限并刷新",
+        "clear_failed": "清空失败，记录仍保留，请检查文件权限",
+        "clear_ok": "已清空历史记录",
+        "retention_warn": "将立即删除 {days} 天以前的记录，无法恢复。继续吗？",
+        "privacy_none": "记录已关闭",
+        "history_empty_off": "记录已关闭，暂无历史",
+        "history_empty": "暂无记录",
+        "history_scope": "全选复制包含保留期内全部记录",
+        "privacy_live": "记录中 · {parts}",
+        "discard": "放弃修改",
+        "settings_unsaved": "有尚未应用的修改",
+        "settings_discard": "放弃尚未应用的引擎和快捷键修改？",
+        "settings_live": "立即生效",
+        "settings_invalid": "格式无效",
+        "settings_dup": "快捷键重复",
+        "settings_ready": "已生效",
+        "settings_wait": "等待注册",
+        "settings_error": "注册失败，正在重试",
+        "settings_busy": "已被占用，正在重试",
+        "settings_changed": "待应用",
+        "settings_guide": "输入组合键名称，例如 Ctrl+Shift+F。支持字母、数字或 F1–F24。",
+        "engine_auto": "自动 · 优先 RapidOCR",
+        "privacy_note": "隐私设置立即生效。首次启动时全部关闭。",
+        "ime_missing": "输入法组件不可用，原偏好保留。",
+        "ime_dep": "仅在键盘记录开启时生效。",
+        "start_off": "关闭",
+        "start_standard": "普通启动",
+        "start_admin": "管理员启动",
+        "start_hint": "登录 Windows 时启动。管理员模式需系统授权。",
+        "start_check": "已请求系统授权，请稍后重新打开此页核对。",
+        "start_conflict": "检测到两项启动设置，请选择保留的方式。",
+        "ocr_busy": "引擎仍在处理上次请求，请稍后再试",
+        "btn_find": "查找",
+        "btn_copy_text": "复制文字",
+        "btn_copy_full": "复制全文",
+        "btn_previous": "上一项",
+        "btn_next": "下一项",
+        "sel_drag": "拖动选择文字",
+        "close_unsaved": "关闭记录的偏好尚未保存。重启后可能恢复记录。仍要关闭设置吗？",
+        "quit_unsaved": "关闭记录的偏好未能保存。下次启动可能恢复记录。仍要退出吗？选“否”可返回隐私页重试。",
     },
     "en": {
-        "tray_tooltip": "Screen OCR + Input History\nLeft: OCR · Right: menu",
-        "tray_ocr": "Recognize Screen (Ctrl+Alt+F)",
-        "tray_keylog": "Input History (Ctrl+Alt+X)",
-        "tray_new_text": "New Text Document (Ctrl+Alt+N)",
-        "tray_language": "Language",
-        "tray_lang_zh": "中文",
-        "tray_lang_en": "English",
+        "tray_tooltip": "Region OCR · Left click to capture, right click for menu",
+        "tray_ocr": "Region OCR ({hotkey})",
+        "tray_settings": "Settings",
+        "tray_history": "Input History ({hotkey})",
+        "tray_new_text": "New Text Document ({hotkey})",
         "tray_quit": "Quit",
+        "hotkey_register_failed_title": "Hotkey Registration Failed",
+        "hotkey_register_failed": "These shortcuts are unavailable. Retrying every 30 seconds. {hotkeys}",
+        "settings_title": "Settings",
+        "settings_general": "General & shortcuts",
+        "settings_input": "Privacy & retention",
+        "settings_autostart": "Startup",
+        "settings_language": "Language",
+        "settings_ocr_engine": "OCR Engine",
+        "settings_hotkeys": "Hotkeys",
+        "settings_hotkey_ocr": "Region OCR",
+        "settings_hotkey_history": "Input History",
+        "settings_hotkey_new_text": "New Text",
+        "settings_apply": "Apply changes",
+        "settings_saved": "Settings saved",
+        "region_ocr": "Recognize",
+        "region_copy": "Copy image",
+        "region_close": "Close",
+        "region_too_small": "Too small. Drag a larger area.",
+        "region_copy_ok": "Image copied",
         # Built-in text editor
         "text_editor_untitled": "Untitled",
         "text_editor_suffix": "Text Document",
         "text_editor_file": "File",
+        "text_editor_open": "Open…",
         "text_editor_save": "Save",
         "text_editor_save_as": "Save As…",
         "text_editor_close": "Close",
         "text_editor_chars": "Characters: {count}",
         "text_editor_save_error_title": "Save Failed",
         "text_editor_save_error": "Could not save the file:\n{err}",
+        "text_editor_open_error_title": "Open Failed",
+        "text_editor_open_error": "Could not open the file:\n{err}",
         "text_editor_close_title": "Save Changes",
-        "text_editor_close_msg": "This document has unsaved changes. Save them first?",
+        "text_editor_close_msg": "Save changes to “{name}”?",
         "text_editor_filetype": "Text documents",
         "text_editor_all_files": "All files",
-        "win_title": "Input History (Ctrl+Alt+X)  @S.HZ & XIA",
-        "header_title": "Keyboard + Clipboard",
-        "btn_reload": "🔄 Reload",
-        "btn_copy_all": "📋 Copy All",
-        "btn_clear": "🧹 Clear",
-        "cb_autostart": "🚀 Start with Windows (Admin)",
-        "cb_autostart_user": "🚩 Start with Windows (User)",
-        "tooltip_autostart_admin": "Admin autostart: needs UAC; full features (global keyboard hook).",
-        "tooltip_autostart_user": "User autostart: no UAC; OCR/clipboard/input only, without elevated global hook.",
-        "cb_keylog": "⌨️ Keyboard log",
-        "cb_clipboard": "📋 Clipboard watch",
-        "cb_uia": "🆎 Chinese IME capture",
-        "privacy_hint": "Privacy switches: OFF by default. Local file only, never uploaded.",
-        "tray_status_prefix": "Recording",
-        "tray_status_off": "Recording: OFF",
-        "tray_status_on": "Recording: {parts}",
-        "label_retention": "Keep:",
+        "win_title": "Input history",
+        "header_title": "Input history",
+        "btn_reload": "Refresh",
+        "btn_copy_all": "Copy all",
+        "btn_clear": "Clear",
+        "cb_keylog": "Keyboard",
+        "cb_clipboard": "Clipboard",
+        "cb_uia": "Chinese IME",
+        "privacy_hint": "Local history can include passwords, codes and private messages. Turning recording off does not delete existing entries.",
+        "label_retention": "Keep history",
         "days_suffix": "d",
         "loading": "Loading…",
         "count_full": "{total} entries · {chars} chars (fully loaded)",
@@ -247,30 +369,69 @@ _I18N = {
         "toast_autostart_remove_fail": "Failed to remove autostart (needs admin)",
         "toast_uac_fail": "UAC failed or was declined",
         "dlg_autostart_title": "Confirm Autostart",
-        "dlg_autostart_msg": "Autostart requires restarting this app as administrator.\nClick OK to trigger UAC and install the task.",
+        "dlg_autostart_msg": "Windows approval is required for administrator startup. Continue?",
         "btn_cancel": "Cancel",
-        "btn_confirm_admin": "OK (restart as admin)",
         "dlg_clear_title": "Confirm Clear",
-        "dlg_clear_msg": "Clear all current input history?\nThis cannot be undone.",
-        "ocr_loading": "🔍 Recognizing screen text...",
+        "dlg_clear_msg": "Permanently delete all local input history, including entries not loaded here?",
+        "ocr_loading": "Recognizing text…",
         "ocr_screencap_fail": "Screenshot failed: {err}",
-        "ocr_no_text": "No text recognized",
-        "ocr_timeout": "OCR timed out (>{sec}s), giving up",
-        "ocr_fail": "OCR failed: {err}",
-        "overlay_placeholder": "🔍",
-        "overlay_hint": "Enter next · Shift+Enter prev · Click \"Select\" on the left to enter select mode · Esc to close",
-        "overlay_no_match": "0 matches",
-        "overlay_zero_status": "0/0",
-        "overlay_select_tip": "Select mode: drag to select text · click \"Exit Select\" or press Esc to exit",
-        "overlay_select_btn_tooltip": "Select mode: drag to select text directly",
+        "ocr_no_text": "No text detected. Select a larger area.",
+        "ocr_timeout": "No response after {sec} seconds",
+        "ocr_fail": "Recognition failed. Check the engine or language pack.",
+        "overlay_no_match": "No match",
         "btn_select": "Select",
-        "btn_select_exit": "Exit Select",
-        "btn_rescan": "Rescan",
-        "sel_btn_copy": "📋 Copy selection ({n})",
-        "sel_btn_close": "✖",
-        "sel_toast_copied": "Copied {n} chars",
+        "btn_select_exit": "Back to search",
+        "btn_rescan": "Select again",
+        "sel_btn_copy": "Copy selection ({n})",
+        "sel_toast_copied": "Copied {n} characters",
         "sel_toast_empty": "No text in selection",
-        "startup_line": "[screen_search] started: OCR={ocr} · KeyLog={kl} · NewText={nt}",
+        "startup_line": "[screen_search] started: OCR={ocr} · History={history} · NewText={nt}",
+        "encoding_fallback": "This encoding cannot represent some characters. The original is unchanged. Save a UTF-8 copy?",
+        "copy_failed": "Clipboard unavailable. Please retry.",
+        "copy_empty": "No text to copy",
+        "save_failed": "Could not save settings. Check file permissions and retry.",
+        "privacy_unsaved": "Off for this session. Saving failed. Retry before restarting.",
+        "retry": "Retry",
+        "read_failed": "Could not read history. Check permissions and refresh.",
+        "clear_failed": "Could not clear history. Check permissions and retry.",
+        "clear_ok": "History cleared",
+        "retention_warn": "Records older than {days} days will be permanently deleted. Continue?",
+        "privacy_none": "Recording off",
+        "history_empty_off": "Recording is off. No history.",
+        "history_empty": "No records yet",
+        "history_scope": "Copy all includes all retained entries",
+        "privacy_live": "Recording · {parts}",
+        "discard": "Discard",
+        "settings_unsaved": "Unapplied changes",
+        "settings_discard": "Discard unapplied engine and shortcut changes?",
+        "settings_live": "Applies immediately",
+        "settings_invalid": "Invalid shortcut",
+        "settings_dup": "Duplicate",
+        "settings_ready": "Active",
+        "settings_wait": "Pending",
+        "settings_error": "Unavailable · retrying",
+        "settings_busy": "In use · retrying",
+        "settings_changed": "Edited",
+        "settings_guide": "Type a combination such as Ctrl+Shift+F. Use A–Z, 0–9 or F1–F24.",
+        "engine_auto": "Auto · prefer RapidOCR",
+        "privacy_note": "Privacy changes take effect immediately. All sources default to off.",
+        "ime_missing": "IME support unavailable. Your preference is preserved.",
+        "ime_dep": "Only active when keyboard recording is on.",
+        "start_off": "Off",
+        "start_standard": "Standard",
+        "start_admin": "Administrator",
+        "start_hint": "Launch at sign-in. Administrator mode requires system approval.",
+        "start_check": "Approval requested. Reopen this tab to check the result.",
+        "start_conflict": "Two startup options are set. Choose one.",
+        "ocr_busy": "The engine is still busy. Try again shortly.",
+        "btn_find": "Find",
+        "btn_copy_text": "Copy text",
+        "btn_copy_full": "Copy all",
+        "btn_previous": "Previous",
+        "btn_next": "Next",
+        "sel_drag": "Drag to select",
+        "close_unsaved": "Some off switches could not be saved. Recording may resume after restarting. Close Settings anyway?",
+        "quit_unsaved": "Some off switches were not saved. Recording may resume on restart. Quit anyway? Choose No to retry from Privacy.",
     },
 }
 
@@ -285,10 +446,7 @@ def _load_lang():
 
 
 def _save_lang(lang):
-    try:
-        _atomic_write_json(LANG_CONFIG_FILE, {"lang": lang})
-    except Exception:
-        pass
+    _atomic_write_json(LANG_CONFIG_FILE, {"lang": lang})
 
 
 LANG = _load_lang()
@@ -312,8 +470,8 @@ def set_lang(new_lang):
     global LANG
     if new_lang not in _I18N or new_lang == LANG:
         return
-    LANG = new_lang
     _save_lang(new_lang)
+    LANG = new_lang
     for cb in list(_lang_listeners):
         try:
             cb()
@@ -372,9 +530,10 @@ class KeyLogStore:
         self._lock = threading.Lock()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self._last_cleanup_day = None
+        self.privacy_unsaved = False
         cfg = self._load_config()
         self.retention_days = cfg.get("retention_days", KEYLOG_RETENTION_DAYS_DEFAULT)
-        # 隐私 opt-in：所有片面默认关闭，需长官在输入记录面板里手动启用
+        # 隐私 opt-in：默认关闭，仅在设置中主动启用
         self.keylog_enabled = bool(cfg.get("keylog_enabled", False))
         self.clipboard_enabled = bool(cfg.get("clipboard_enabled", False))
         self.uia_enabled = bool(cfg.get("uia_enabled", False))
@@ -391,9 +550,9 @@ class KeyLogStore:
                         d = KEYLOG_RETENTION_DAYS_DEFAULT
                     return {
                         "retention_days": d,
-                        "keylog_enabled": bool(raw.get("keylog_enabled", False)),
-                        "clipboard_enabled": bool(raw.get("clipboard_enabled", False)),
-                        "uia_enabled": bool(raw.get("uia_enabled", False)),
+                        "keylog_enabled": raw.get("keylog_enabled") is True,
+                        "clipboard_enabled": raw.get("clipboard_enabled") is True,
+                        "uia_enabled": raw.get("uia_enabled") is True,
                     }
         except Exception:
             pass
@@ -404,49 +563,50 @@ class KeyLogStore:
             "uia_enabled": False,
         }
 
-    def _save_config(self):
+    def _save_config(self, **changes):
+        data = {
+            "retention_days": self.retention_days,
+            "keylog_enabled": self.keylog_enabled,
+            "clipboard_enabled": self.clipboard_enabled,
+            "uia_enabled": self.uia_enabled,
+        }
+        data.update(changes)
+        _atomic_write_json(self.config_path, data)
+        self.privacy_unsaved = False
+
+    def _set_privacy(self, field, on):
+        # Stop immediately. Never start a new source when consent cannot be saved.
+        if not on:
+            setattr(self, field, False)
         try:
-            data = {
-                "retention_days": self.retention_days,
-                "keylog_enabled": self.keylog_enabled,
-                "clipboard_enabled": self.clipboard_enabled,
-                "uia_enabled": self.uia_enabled,
-            }
-            _atomic_write_json(self.config_path, data)
-        except Exception:
-            pass
+            self._save_config(**{field: bool(on)})
+        except OSError:
+            if not on:
+                self.privacy_unsaved = True
+            raise
+        setattr(self, field, bool(on))
 
     def set_keylog_enabled(self, on):
-        self.keylog_enabled = bool(on)
-        self._save_config()
+        self._set_privacy("keylog_enabled", on)
 
     def set_clipboard_enabled(self, on):
-        self.clipboard_enabled = bool(on)
-        self._save_config()
+        self._set_privacy("clipboard_enabled", on)
 
     def set_uia_enabled(self, on):
-        self.uia_enabled = bool(on)
-        self._save_config()
-
-    def _load_retention(self):
-        # 向后兼容保留（未使用）
-        return self._load_config().get("retention_days", KEYLOG_RETENTION_DAYS_DEFAULT)
+        self._set_privacy("uia_enabled", on)
 
     def set_retention_days(self, days):
-        if days not in KEYLOG_RETENTION_CHOICES:
+        if days not in KEYLOG_RETENTION_CHOICES or days == self.retention_days:
             return
+        self._save_config(retention_days=days)
         self.retention_days = days
-        self._save_config()
-        # 立即按新窗口整理
         threading.Thread(target=self.cleanup, daemon=True).start()
 
     def clear_all(self):
-        """清空当前所有输入记录"""
         with self._lock:
             try:
-                if os.path.exists(self.path):
-                    os.remove(self.path)
-            except Exception:
+                os.remove(self.path)
+            except FileNotFoundError:
                 pass
 
     def _cutoff_ts(self):
@@ -459,7 +619,7 @@ class KeyLogStore:
     def append(self, kind, text):
         if not text and kind != "clip":
             return
-        # opt-in 闸门：默认关闭，需在输入记录面板里手动启用
+        # 默认关闭，仅在独立设置页主动启用。
         if kind in ("key", "ime") and not self.keylog_enabled:
             return
         if kind == "ime" and not self.uia_enabled:
@@ -529,8 +689,6 @@ class KeyLogStore:
         """Read one bounded page ending before *end_offset* without loading all JSONL."""
         cutoff = self._cutoff_ts()
         with self._lock:
-            if not os.path.exists(self.path):
-                return [], 0, False
             try:
                 with open(self.path, "rb") as f:
                     file_size = f.seek(0, os.SEEK_END)
@@ -583,7 +741,7 @@ class KeyLogStore:
                         return [], 0, False
                     before = selected[0][0]
                     return [rec for _, rec in selected], before, before > 0
-            except Exception:
+            except FileNotFoundError:
                 return [], 0, False
 
     @staticmethod
@@ -1300,10 +1458,79 @@ def _count_document_characters(content):
     return sum(1 for char in content if not char.isspace())
 
 
-def _write_text_document(path, content):
-    """以 UTF-8 保存文本文档。"""
-    with open(path, "w", encoding="utf-8", newline="") as handle:
-        handle.write(content)
+def _write_text_document(path, content, encoding="utf-8"):
+    """Encode completely before touching the destination, even on Save As."""
+    payload = content.encode(encoding)
+    if encoding == "utf-16-be":
+        payload = codecs.BOM_UTF16_BE + payload
+    target = os.path.realpath(path)
+    directory = os.path.dirname(target)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".note-", suffix=".tmp",
+                                         delete=False) as handle:
+            temp = handle.name
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, target)
+        temp = None
+    finally:
+        if temp:
+            try:
+                os.unlink(temp)
+            except FileNotFoundError:
+                pass
+
+
+def _read_text_document(path):
+    """读取常见 Windows 文本编码，返回 (content, encoding)。"""
+    with open(path, "rb") as handle:
+        raw = handle.read()
+
+    if raw.startswith(codecs.BOM_UTF8):
+        return raw.decode("utf-8-sig"), "utf-8-sig"
+    if raw.startswith(codecs.BOM_UTF16_BE):
+        return raw[2:].decode("utf-16-be"), "utf-16-be"
+    if raw.startswith(codecs.BOM_UTF16_LE):
+        return raw.decode("utf-16"), "utf-16"
+
+    candidates = ["utf-8"]
+    if os.name == "nt":
+        candidates.append("mbcs")
+    candidates.append("gb18030")
+    last_error = None
+    for encoding in candidates:
+        try:
+            return raw.decode(encoding), encoding
+        except (LookupError, UnicodeDecodeError) as exc:
+            last_error = exc
+    raise UnicodeError(str(last_error or "unsupported text encoding"))
+
+
+def _load_editor_state(path=EDITOR_STATE_FILE):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+        geometry = state.get("geometry", {})
+        keys = ("x", "y", "width", "height")
+        if all(isinstance(geometry.get(key), int) for key in keys):
+            result = {key: int(geometry[key]) for key in keys}
+            if isinstance(geometry.get("dpi"), int):
+                result["dpi"] = max(48, int(geometry["dpi"]))
+            return result
+    except Exception:
+        pass
+    return None
+
+
+def _save_editor_state(geometry, path=EDITOR_STATE_FILE):
+    data = {"geometry": {
+        key: int(geometry[key]) for key in ("x", "y", "width", "height")
+    }}
+    if "dpi" in geometry:
+        data["geometry"]["dpi"] = max(48, int(geometry["dpi"]))
+    _atomic_write_json(path, data)
 
 
 def _scaled_editor_metrics(screen_height):
@@ -1358,23 +1585,227 @@ def _virtual_screen_metrics(win):
         return (0, 0, width, height), height
 
 
+class _EDITOR_RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long), ("top", ctypes.c_long),
+        ("right", ctypes.c_long), ("bottom", ctypes.c_long),
+    ]
+
+
+class _EDITOR_MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD), ("rcMonitor", _EDITOR_RECT),
+        ("rcWork", _EDITOR_RECT), ("dwFlags", wt.DWORD),
+    ]
+
+
+def _monitor_bounds_at_cursor():
+    """Return the physical bounds of the display containing the cursor."""
+    user32 = ctypes.windll.user32
+    point = wt.POINT()
+    if not user32.GetCursorPos(ctypes.byref(point)):
+        raise OSError("GetCursorPos failed")
+    monitor = user32.MonitorFromPoint(point, 2)
+    if not monitor:
+        raise OSError("MonitorFromPoint failed")
+    info = _EDITOR_MONITORINFO()
+    info.cbSize = ctypes.sizeof(_EDITOR_MONITORINFO)
+    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        raise OSError("GetMonitorInfoW failed")
+    rect = info.rcMonitor
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def _place_ocr_window(win, x, y, width, height):
+    """Place a Tk top-level at absolute virtual-desktop coordinates."""
+    win.geometry(f"{width}x{height}+0+0")
+    win.update_idletasks()
+    user32 = ctypes.windll.user32
+    user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+    user32.GetAncestor.restype = wt.HWND
+    user32.SetWindowPos.argtypes = [
+        wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, wt.UINT,
+    ]
+    user32.SetWindowPos.restype = wt.BOOL
+    hwnd = user32.GetAncestor(win.winfo_id(), 2)
+    if not hwnd or not user32.SetWindowPos(hwnd, None, x, y, width, height, 0x0014):
+        raise OSError("SetWindowPos failed")
+
+
+def _monitor_work_area(win, saved_geometry=None):
+    """返回目标显示器工作区和有效 DPI；优先使用已保存窗口所在屏。"""
+    try:
+        user32 = ctypes.windll.user32
+        user32.MonitorFromRect.argtypes = [ctypes.POINTER(_EDITOR_RECT), wt.DWORD]
+        user32.MonitorFromRect.restype = wt.HANDLE
+        monitor = None
+        if saved_geometry:
+            rect = _EDITOR_RECT(
+                saved_geometry["x"], saved_geometry["y"],
+                saved_geometry["x"] + saved_geometry["width"],
+                saved_geometry["y"] + saved_geometry["height"],
+            )
+            monitor = user32.MonitorFromRect(ctypes.byref(rect), 2)
+        if not monitor:
+            point = wt.POINT()
+            if not user32.GetCursorPos(ctypes.byref(point)):
+                raise OSError("GetCursorPos failed")
+            monitor = user32.MonitorFromPoint(point, 2)
+        if not monitor:
+            raise OSError("MonitorFromPoint failed")
+
+        info = _EDITOR_MONITORINFO()
+        info.cbSize = ctypes.sizeof(_EDITOR_MONITORINFO)
+        if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            raise OSError("GetMonitorInfoW failed")
+
+        dpi = 96
+        try:
+            shcore = ctypes.windll.shcore
+            shcore.GetDpiForMonitor.argtypes = [
+                wt.HANDLE, ctypes.c_int,
+                ctypes.POINTER(wt.UINT), ctypes.POINTER(wt.UINT),
+            ]
+            shcore.GetDpiForMonitor.restype = ctypes.c_long
+            x_dpi = wt.UINT()
+            y_dpi = wt.UINT()
+            if shcore.GetDpiForMonitor(
+                monitor, 0, ctypes.byref(x_dpi), ctypes.byref(y_dpi)
+            ) == 0:
+                dpi = max(96, int(x_dpi.value))
+        except Exception:
+            pass
+        work = info.rcWork
+        return (work.left, work.top, work.right, work.bottom), dpi
+    except Exception:
+        bounds, height = _virtual_screen_metrics(win)
+        return bounds, max(96, round(96 * height / TEXT_EDITOR_REFERENCE_HEIGHT))
+
+
+def _copy_image_to_clipboard(image, owner):
+    """把 PIL 图片以 CF_DIB 写入 Windows 剪贴板，可直接粘贴到常见应用。"""
+    stream = io.BytesIO()
+    image.convert("RGB").save(stream, format="BMP")
+    _write_clipboard(owner, 8, stream.getvalue()[14:])  # CF_DIB
+
+
+def _copy_text_to_clipboard(owner, text):
+    if not text:
+        return False
+    text = text.replace("\x00", "")
+    payload = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    suppress_clipboard(payload)
+    _write_clipboard(owner, 13, (payload + "\x00").encode("utf-16-le"))
+    return True
+
+
+def _write_clipboard(owner, fmt, data):
+    """Only report success once Windows accepts ownership of the data."""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [wt.HWND]
+    user32.OpenClipboard.restype = wt.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wt.BOOL
+    user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
+    user32.SetClipboardData.restype = wt.HANDLE
+    kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wt.HANDLE
+    kernel32.GlobalLock.argtypes = [wt.HANDLE]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wt.HANDLE]
+    kernel32.GlobalUnlock.restype = wt.BOOL
+    kernel32.GlobalFree.argtypes = [wt.HANDLE]
+    kernel32.GlobalFree.restype = wt.HANDLE
+
+    handle = kernel32.GlobalAlloc(0x0002, len(data))
+    if not handle:
+        raise MemoryError("GlobalAlloc failed")
+    try:
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            raise MemoryError("GlobalLock failed")
+        try:
+            ctypes.memmove(pointer, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(handle)
+        hwnd = owner.winfo_id()
+        for _attempt in range(4):
+            if user32.OpenClipboard(hwnd):
+                break
+            time.sleep(0.015)
+        else:
+            raise OSError("OpenClipboard failed")
+        try:
+            if not user32.EmptyClipboard() or not user32.SetClipboardData(fmt, handle):
+                raise OSError("Clipboard write failed")
+            handle = None
+        finally:
+            user32.CloseClipboard()
+    finally:
+        if handle:
+            kernel32.GlobalFree(handle)
+
+
+def _editor_geometry_for_work_area(work_area, dpi, saved_geometry=None):
+    """生成完全位于目标工作区内的物理像素窗口坐标。"""
+    left, top, right, bottom = [int(value) for value in work_area]
+    work_width = max(1, right - left)
+    work_height = max(1, bottom - top)
+    scale = max(0.75, float(dpi) / 96.0)
+    min_width = min(work_width, max(320, round(420 * scale)))
+    min_height = min(work_height, max(260, round(360 * scale)))
+
+    if saved_geometry:
+        saved_dpi = max(48, int(saved_geometry.get("dpi", dpi)))
+        dpi_ratio = float(dpi) / saved_dpi
+        width = max(min_width, round(int(saved_geometry["width"]) * dpi_ratio))
+        height = max(min_height, round(int(saved_geometry["height"]) * dpi_ratio))
+        x = int(saved_geometry["x"])
+        y = int(saved_geometry["y"])
+    else:
+        width = round(TEXT_EDITOR_WIDTH * scale)
+        height = round(TEXT_EDITOR_HEIGHT * scale)
+        x = right - width - round(60 * scale)
+        y = top + round(TEXT_EDITOR_Y * scale)
+
+    width = min(width, work_width)
+    height = min(height, work_height)
+    x = min(max(x, left), right - width)
+    y = min(max(y, top), bottom - height)
+    return {
+        "x": x, "y": y, "width": width, "height": height, "scale": scale,
+    }
+
+
 class TextDocumentWindow:
     """轻量文本编辑器：自动换行、14 号字、字数统计与保存。"""
 
     def __init__(self, root, on_closed=None):
         self.file_path = None
+        self._encoding = "utf-8"
+        self._count_job = None
         self._dirty = False
         self._on_closed = on_closed
         self._closed = False
+        self._geometry_save_job = None
+        self._geometry_ready = False
 
         self.win = tk.Toplevel(root)
         # 使用完整的 Windows 标准标题栏、边框、阴影和原生拖动行为。
         self.win.withdraw()
-        virtual_bounds, screen_height = _virtual_screen_metrics(self.win)
-        geometry, self._ui_scale = _scaled_editor_geometry(
-            virtual_bounds, screen_height
+        saved_geometry = _load_editor_state()
+        work_area, dpi = _monitor_work_area(self.win, saved_geometry)
+        placement = _editor_geometry_for_work_area(
+            work_area, dpi, saved_geometry
         )
-        self._editor_geometry = geometry
+        geometry = (
+            f"{placement['width']}x{placement['height']}"
+            f"{placement['x']:+d}{placement['y']:+d}"
+        )
+        self._ui_scale = placement["scale"]
+        self._initial_position = placement["x"], placement["y"]
         self.win.geometry(geometry)
         self.win.resizable(True, True)
         self.win.protocol("WM_DELETE_WINDOW", self._close)
@@ -1410,6 +1841,10 @@ class TextDocumentWindow:
             padx=max(8, round(10 * self._ui_scale)),
         )
         self.count_label.pack(side="right", fill="y")
+        self.encoding_label = tk.Label(
+            self.top_bar, bg="#f3f3f3", fg="#515c6a", font=("Segoe UI", 9)
+        )
+        self.encoding_label.pack(side="right", fill="y")
 
         body = tk.Frame(self.win, bg="#ffffff")
         body.pack(fill="both", expand=True)
@@ -1457,8 +1892,10 @@ class TextDocumentWindow:
 
         self.text.bind("<<Modified>>", self._on_modified)
         self.win.bind("<Control-s>", self._save_shortcut)
+        self.win.bind("<Control-o>", self._open_shortcut)
         self.win.bind("<Control-Shift-s>", self._save_as_shortcut)
         self.win.bind("<Control-Shift-S>", self._save_as_shortcut)
+        self.win.bind("<Configure>", self._schedule_geometry_save)
 
         self._lang_listener = self._refresh_language
         register_lang_listener(self._lang_listener)
@@ -1477,6 +1914,10 @@ class TextDocumentWindow:
     def _build_menu(self):
         old_menu = getattr(self, "_file_menu", None)
         file_menu = tk.Menu(self._file_button, tearoff=False)
+        file_menu.add_command(
+            label=t("text_editor_open"), accelerator="Ctrl+O", command=self._open
+        )
+        file_menu.add_separator()
         file_menu.add_command(
             label=t("text_editor_save"), accelerator="Ctrl+S", command=self._save
         )
@@ -1582,10 +2023,53 @@ class TextDocumentWindow:
         """直接显示 Windows 标准装饰窗口，不修改原生样式或 WndProc。"""
         try:
             self.win.deiconify()
+            if hasattr(self, "_initial_position"):
+                _move_native_window(self.win, *self._initial_position)
+            self._geometry_ready = True
             self.win.after(120, self._focus_and_release_topmost)
         except Exception:
             self.win.deiconify()
+            self._geometry_ready = True
             self._focus_and_release_topmost()
+
+    def _schedule_geometry_save(self, _event=None):
+        if not self._geometry_ready or self._closed:
+            return
+        if self._geometry_save_job is not None:
+            try:
+                self.win.after_cancel(self._geometry_save_job)
+            except Exception:
+                pass
+        try:
+            self._geometry_save_job = self.win.after(500, self._save_geometry)
+        except Exception:
+            self._geometry_save_job = None
+
+    def _current_geometry(self):
+        self.win.update_idletasks()
+        return {
+            "x": int(self.win.winfo_x()),
+            "y": int(self.win.winfo_y()),
+            "width": int(self.win.winfo_width()),
+            "height": int(self.win.winfo_height()),
+        }
+
+    def _save_geometry(self):
+        self._geometry_save_job = None
+        try:
+            geometry = self._current_geometry()
+            work_area, dpi = _monitor_work_area(self.win, geometry)
+            geometry["dpi"] = dpi
+            placement = _editor_geometry_for_work_area(
+                work_area, dpi, geometry
+            )
+            state = {
+                key: placement[key] for key in ("x", "y", "width", "height")
+            }
+            state["dpi"] = dpi
+            _save_editor_state(state)
+        except Exception:
+            pass
 
     def _document_name(self):
         if self.file_path:
@@ -1594,6 +2078,12 @@ class TextDocumentWindow:
 
     def _update_title(self):
         dirty = "*" if self._dirty else ""
+        if self.file_path:
+            label = {"mbcs": "ANSI", "utf-8-sig": "UTF-8 BOM"}.get(
+                self._encoding, self._encoding.upper())
+            self.encoding_label.config(text=label)
+        else:
+            self.encoding_label.config(text="")
         self.win.title(
             f"{dirty}{self._document_name()} - {t('text_editor_suffix')}"
         )
@@ -1602,19 +2092,29 @@ class TextDocumentWindow:
         return self.text.get("1.0", "end-1c")
 
     def _update_count(self):
+        if self._count_job is not None:
+            self.win.after_cancel(self._count_job)
+            self._count_job = None
         count = _count_document_characters(self._content())
         self.count_label.config(text=t("text_editor_chars", count=count))
 
     def _on_modified(self, _event=None):
         if not self.text.edit_modified():
             return
-        self._dirty = True
         self.text.edit_modified(False)
-        self._update_title()
-        self._update_count()
+        if not self._dirty:
+            self._dirty = True
+            self._update_title()
+        if self._count_job is not None:
+            self.win.after_cancel(self._count_job)
+        self._count_job = self.win.after(160, self._update_count)
 
     def _save_shortcut(self, _event=None):
         self._save()
+        return "break"
+
+    def _open_shortcut(self, _event=None):
+        self._open()
         return "break"
 
     def _save_as_shortcut(self, _event=None):
@@ -1624,24 +2124,60 @@ class TextDocumentWindow:
     def _save(self):
         if not self.file_path:
             return self._save_as()
+        return self._commit_save(self.file_path, self._encoding)
+
+    def _commit_save(self, path, encoding):
         try:
-            _write_text_document(self.file_path, self._content())
+            _write_text_document(path, self._content(), encoding)
+        except UnicodeEncodeError:
+            if encoding != "utf-8" and messagebox.askyesno(
+                t("text_editor_save_error_title"), t("encoding_fallback"),
+                parent=self.win, default="no",
+            ):
+                return self._save_as(encoding="utf-8")
+            return False
         except OSError as exc:
             messagebox.showerror(
                 t("text_editor_save_error_title"),
-                t("text_editor_save_error", err=exc),
-                parent=self.win,
+                t("text_editor_save_error", err=exc), parent=self.win,
             )
             return False
+        self.file_path, self._encoding = path, encoding
         self._dirty = False
         self._update_title()
         return True
 
-    def _save_as(self):
+    def _save_as(self, encoding=None):
         path = filedialog.asksaveasfilename(
-            parent=self.win,
-            title=t("text_editor_save_as"),
+            parent=self.win, title=t("text_editor_save_as"),
             defaultextension=".txt",
+            filetypes=[(t("text_editor_filetype"), "*.txt"),
+                       (t("text_editor_all_files"), "*.*")],
+        )
+        if not path:
+            return False
+        return self._commit_save(path, encoding or self._encoding)
+
+    def _confirm_save_changes(self):
+        if not self._dirty:
+            return True
+        choice = messagebox.askyesnocancel(
+            t("text_editor_close_title"),
+            t("text_editor_close_msg", name=self._document_name()),
+            parent=self.win,
+        )
+        if choice is None:
+            return False
+        if choice and not self._save():
+            return False
+        return True
+
+    def _open(self):
+        if not self._confirm_save_changes():
+            return False
+        path = filedialog.askopenfilename(
+            parent=self.win,
+            title=t("text_editor_open"),
             filetypes=[
                 (t("text_editor_filetype"), "*.txt"),
                 (t("text_editor_all_files"), "*.*"),
@@ -1649,13 +2185,27 @@ class TextDocumentWindow:
         )
         if not path:
             return False
-        previous_path = self.file_path
+        try:
+            content, encoding = _read_text_document(path)
+        except (OSError, UnicodeError) as exc:
+            messagebox.showerror(
+                t("text_editor_open_error_title"),
+                t("text_editor_open_error", err=exc),
+                parent=self.win,
+            )
+            return False
+
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", content)
+        self.text.edit_reset()
+        self.text.edit_modified(False)
         self.file_path = path
-        if self._save():
-            return True
-        self.file_path = previous_path
+        self._encoding = encoding
+        self._dirty = False
         self._update_title()
-        return False
+        self._update_count()
+        self._focus_editor()
+        return True
 
     def _refresh_language(self):
         try:
@@ -1667,21 +2217,22 @@ class TextDocumentWindow:
         except Exception:
             pass
 
-    def _close(self):
+    def _close(self, *, confirmed=False):
         if self._closed:
             return
-        if self._dirty:
-            choice = messagebox.askyesnocancel(
-                t("text_editor_close_title"),
-                t("text_editor_close_msg"),
-                parent=self.win,
-            )
-            if choice is None:
-                return
-            if choice and not self._save():
-                return
-
+        if not confirmed and not self._confirm_save_changes():
+            return
+        if self._count_job is not None:
+            self.win.after_cancel(self._count_job)
+            self._count_job = None
         self._closed = True
+        if self._geometry_save_job is not None:
+            try:
+                self.win.after_cancel(self._geometry_save_job)
+            except Exception:
+                pass
+            self._geometry_save_job = None
+        self._save_geometry()
         try:
             unregister_lang_listener(self._lang_listener)
         except Exception:
@@ -1698,226 +2249,159 @@ class TextDocumentWindow:
 # ============================================================
 #              KeyLog Viewer（Tk 只读窗口）
 # ============================================================
+# Shared Windows tool palette. Font sizes are points, dimensions are logical pixels.
+UI_BG = "#14191f"
+UI_PANEL = "#202731"
+UI_FIELD = "#10151c"
+UI_BUTTON = "#303b49"
+UI_TEXT = "#f5f8fc"
+UI_MUTED = "#b6c2d1"
+UI_ACCENT = "#185ccd"
+UI_FOCUS = "#80c5ff"
+UI_OK = "#81deba"
+UI_ERROR = "#ff9c9c"
+UI_FONT = "Microsoft YaHei UI"
+
+
+def _px(widget, value):
+    return max(1, round(value * widget.winfo_fpixels("1i") / 96))
+
+
+def _label(parent, text="", *, color=UI_TEXT, size=10, bold=False, **kw):
+    return tk.Label(parent, text=text, bg=parent["bg"], fg=color,
+                    font=(UI_FONT, size, "bold" if bold else "normal"),
+                    bd=0, anchor="w", justify="left", **kw)
+
+
+def _button(parent, text, command, *, primary=False, danger=False):
+    bg = UI_ACCENT if primary else "#572931" if danger else UI_BUTTON
+    button = tk.Button(
+        parent, text=text, command=command, font=(UI_FONT, 10),
+        fg=UI_TEXT, bg=bg, activeforeground=UI_TEXT,
+        activebackground="#823546" if danger else "#255ebe" if primary else "#425166",
+        disabledforeground=UI_MUTED, bd=0, relief="flat", cursor="hand2",
+        padx=_px(parent, 10), pady=_px(parent, 5),
+        takefocus=True, highlightthickness=1, highlightcolor=UI_FOCUS,
+        highlightbackground=parent["bg"],
+    )
+
+    def invoke(event):
+        button.invoke()
+        return "break"
+
+    button.bind("<Return>", invoke)
+    return button
+
+
+def _move_native_window(win, x, y):
+    """Signed Win32 coordinates, including monitors left or above the primary."""
+    user32 = ctypes.windll.user32
+    user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+    user32.GetAncestor.restype = wt.HWND
+    user32.SetWindowPos.argtypes = [
+        wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT,
+    ]
+    user32.SetWindowPos.restype = wt.BOOL
+    hwnd = user32.GetAncestor(win.winfo_id(), 2)
+    if hwnd:
+        user32.SetWindowPos(hwnd, None, x, y, 0, 0, 0x0015)
+
+
+def _tool_window(root, title, width, height, min_width, min_height):
+    win = tk.Toplevel(root, bg=UI_BG)
+    win.title(title)
+    work, dpi = _monitor_work_area(win)
+    left, top, right, bottom = work
+    scale = max(1, dpi / 96, win.winfo_fpixels("1i") / 96)
+    w = min(round(width * scale), max(1, right - left - 32))
+    h = min(round(height * scale), max(1, bottom - top - 64))
+    win.minsize(min(w, round(min_width * scale)), min(h, round(min_height * scale)))
+    win.geometry(f"{w}x{h}")
+    win.attributes("-topmost", True)
+
+    def show():
+        win.update_idletasks()
+        _move_native_window(win, (left + right - w) // 2, (top + bottom - h) // 2)
+        win.lift()
+        win.focus_force()
+        win.attributes("-topmost", False)
+
+    win.after_idle(show)
+    return win
+
+
+def _privacy_status(store):
+    labels = []
+    if store.keylog_enabled:
+        labels.append(t("cb_keylog"))
+    if store.clipboard_enabled:
+        labels.append(t("cb_clipboard"))
+    if store.keylog_enabled and store.uia_enabled and uia_available():
+        labels.append(t("cb_uia"))
+    return t("privacy_live", parts=" / ".join(labels)) if labels else t("privacy_none")
+
+
 class KeyLogViewer:
-    def __init__(self, root, store):
+    """Read-only, paged history. No recording preferences live here."""
+
+    def __init__(self, root, store, app=None):
         self.store = store
-        self._app = None            # 可选：既存在就用于开关切换后重创 watcher
-        # 分段加载状态
-        self._recs = []            # 仅保留已经分页读取并显示的记录
-        self._before_offset = None # 下一页从该 JSONL 字节偏移之前读取
+        self._app = app
+        self._recs = []
+        self._before_offset = None
         self._has_older = False
         self._loading = False
-        self._sb = None
-        self.win = tk.Toplevel(root)
-        self.win.title(t("win_title"))
-        self.win.geometry("900x600")
-        self.win.attributes("-topmost", True)
-
-        # 两行工具栏：第一行➔标题 + 计数文本，第二行➔功能按钮
-        top = tk.Frame(self.win, bg="#1e1e1e")
+        self._reload_gen = 0
+        self._message_job = None
+        self._after_clear = False
+        self.win = _tool_window(root, t("win_title"), 800, 530, 470, 330)
+        pad = _px(self.win, 16)
+        top = tk.Frame(self.win, bg=UI_PANEL)
         top.pack(fill="x")
-
-        # ---- 第一行：标题 + 计数 ----
-        row2 = tk.Frame(top, bg="#1e1e1e")
-        row2.pack(fill="x")
-
-        self._header_label = tk.Label(
-            row2, text=t("header_title"),
-            fg="#4a90e2", bg="#1e1e1e",
-            font=("Microsoft YaHei", 11, "bold"), padx=10, pady=4,
-        )
-        self._header_label.pack(side="left")
-
-        self.count_label = tk.Label(
-            row2, text="", fg="#aaaaaa", bg="#1e1e1e",
-            font=("Consolas", 10), padx=10, pady=4,
-        )
-        self.count_label.pack(side="left")
-
-        # ---- 第二行：功能按钮 ----
-        row1 = tk.Frame(top, bg="#1e1e1e")
-        row1.pack(fill="x")
-
-        self._btn_reload = tk.Button(
-            row1, text=t("btn_reload"), command=self._reload,
-            bg="#2b2b2b", fg="white", relief="flat",
-            font=("Microsoft YaHei", 9), padx=10,
-        )
-        self._btn_reload.pack(side="left", padx=(8, 4), pady=4)
-
-        self._btn_copy = tk.Button(
-            row1, text=t("btn_copy_all"), command=self._copy_all,
-            bg="#2b2b2b", fg="white", relief="flat",
-            font=("Microsoft YaHei", 9), padx=10,
-        )
-        self._btn_copy.pack(side="left", padx=4, pady=4)
-
-        self._btn_clear = tk.Button(
-            row1, text=t("btn_clear"), command=self._clear_all,
-            bg="#5a2323", fg="#ffdcdc", relief="flat",
-            font=("Microsoft YaHei", 9, "bold"), padx=10,
-        )
-        self._btn_clear.pack(side="left", padx=4, pady=4)
-
-        # 开机自启：两个复选框（普通 / 管理员）
-        self._autostart_user_var = tk.IntVar(value=1 if autostart_exists(privileged=False) else 0)
-        self._autostart_user_cb = tk.Checkbutton(
-            row1, text=t("cb_autostart_user"),
-            variable=self._autostart_user_var,
-            command=self._on_autostart_user_toggle,
-            bg="#1e1e1e", fg="#e6e6e6",
-            activebackground="#1e1e1e", activeforeground="white",
-            selectcolor="#1e1e1e", relief="flat", bd=0,
-            font=("Microsoft YaHei", 9), padx=8, pady=2,
-            highlightthickness=0,
-        )
-        self._autostart_user_cb.pack(side="left", padx=(10, 4), pady=4)
-
-        self._autostart_var = tk.IntVar(value=1 if autostart_exists(privileged=True) else 0)
-        self._autostart_cb = tk.Checkbutton(
-            row1, text=t("cb_autostart"),
-            variable=self._autostart_var,
-            command=self._on_autostart_toggle,
-            bg="#1e1e1e", fg="#e6e6e6",
-            activebackground="#1e1e1e", activeforeground="white",
-            selectcolor="#1e1e1e", relief="flat", bd=0,
-            font=("Microsoft YaHei", 9), padx=8, pady=2,
-            highlightthickness=0,
-        )
-        self._autostart_cb.pack(side="left", padx=(10, 4), pady=4)
-
-        # 保留天数下拉，同一行右侧
-        self._retention_var = tk.StringVar(value=f"{self.store.retention_days} {t('days_suffix')}")
-        self._retention_menu = tk.OptionMenu(
-            row1, self._retention_var,
-            *[f"{d} {t('days_suffix')}" for d in KEYLOG_RETENTION_CHOICES],
-            command=self._on_retention_changed,
-        )
-        self._retention_menu.configure(
-            bg="#2b2b2b", fg="white", activebackground="#3a3a3a",
-            activeforeground="white", relief="flat", highlightthickness=0,
-            font=("Microsoft YaHei", 9), padx=6,
-        )
-        try:
-            self._retention_menu["menu"].configure(
-                bg="#2b2b2b", fg="white", activebackground="#4a90e2",
-                activeforeground="white",
-            )
-        except Exception:
-            pass
-        self._retention_menu.pack(side="right", padx=(2, 8), pady=4)
-        self._retention_label = tk.Label(
-            row1, text=t("label_retention"), fg="#aaaaaa", bg="#1e1e1e",
-            font=("Microsoft YaHei", 9),
-        )
-        self._retention_label.pack(side="right", padx=(6, 0))
-
-        # ---- 第三行：隐私开关（默认全关）----
-        row3 = tk.Frame(top, bg="#1e1e1e")
-        row3.pack(fill="x")
-
-        self._keylog_var = tk.IntVar(value=1 if self.store.keylog_enabled else 0)
-        self._keylog_cb = tk.Checkbutton(
-            row3, text=t("cb_keylog"),
-            variable=self._keylog_var,
-            command=self._on_keylog_toggle,
-            bg="#1e1e1e", fg="#e6e6e6",
-            activebackground="#1e1e1e", activeforeground="white",
-            selectcolor="#1e1e1e", relief="flat", bd=0,
-            font=("Microsoft YaHei", 9), padx=8, pady=2,
-            highlightthickness=0,
-        )
-        self._keylog_cb.pack(side="left", padx=(10, 4), pady=4)
-
-        self._clipboard_var = tk.IntVar(value=1 if self.store.clipboard_enabled else 0)
-        self._clipboard_cb = tk.Checkbutton(
-            row3, text=t("cb_clipboard"),
-            variable=self._clipboard_var,
-            command=self._on_clipboard_toggle,
-            bg="#1e1e1e", fg="#e6e6e6",
-            activebackground="#1e1e1e", activeforeground="white",
-            selectcolor="#1e1e1e", relief="flat", bd=0,
-            font=("Microsoft YaHei", 9), padx=8, pady=2,
-            highlightthickness=0,
-        )
-        self._clipboard_cb.pack(side="left", padx=4, pady=4)
-
-        self._uia_var = tk.IntVar(value=1 if self.store.uia_enabled else 0)
-        self._uia_cb = tk.Checkbutton(
-            row3, text=t("cb_uia"),
-            variable=self._uia_var,
-            command=self._on_uia_toggle,
-            bg="#1e1e1e", fg="#e6e6e6",
-            activebackground="#1e1e1e", activeforeground="white",
-            selectcolor="#1e1e1e", relief="flat", bd=0,
-            font=("Microsoft YaHei", 9), padx=8, pady=2,
-            highlightthickness=0,
-        )
-        self._uia_cb.pack(side="left", padx=4, pady=4)
-        # 若 comtypes/uiautomation 未安装，该开关自动置灰
-        if not uia_available():
-            try:
-                self._uia_var.set(0)
-                self.store.set_uia_enabled(False)
-                self._uia_cb.config(state="disabled", fg="#666666")
-            except Exception:
-                pass
-
-        self._privacy_hint = tk.Label(
-            row3, text=t("privacy_hint"),
-            fg="#888888", bg="#1e1e1e",
-            font=("Microsoft YaHei", 8), padx=10,
-        )
-        self._privacy_hint.pack(side="left", padx=(6, 0))
-
-        text_frame = tk.Frame(self.win, bg="#111111")
-        text_frame.pack(fill="both", expand=True)
-
+        self._header_label = _label(top, size=13, bold=True)
+        self._header_label.pack(anchor="w", padx=pad, pady=(pad, 4))
+        self._privacy_label = _label(top, color=UI_MUTED)
+        self._privacy_label.pack(fill="x", padx=pad)
+        tools = tk.Frame(top, bg=UI_PANEL)
+        tools.pack(fill="x", padx=pad, pady=(10, 12))
+        self._btn_reload = _button(tools, "", self._reload)
+        self._btn_reload.pack(side="left")
+        self._btn_copy = _button(tools, "", self._copy_all, primary=True)
+        self._btn_copy.pack(side="left", padx=8)
+        self._btn_clear = _button(tools, "", self._clear_all, danger=True)
+        self._btn_clear.pack(side="right")
+        self._scope = _label(self.win, color=UI_MUTED, size=9)
+        self._scope.pack(side="bottom", fill="x", padx=pad, pady=(0, 10))
+        self.count_label = _label(self.win, color=UI_MUTED)
+        self.count_label.pack(side="bottom", fill="x", padx=pad, pady=(8, 2))
+        body = tk.Frame(self.win, bg=UI_FIELD)
+        body.pack(fill="both", expand=True)
         self.text = tk.Text(
-            text_frame, wrap="word",
-            bg="#111111", fg="#e6e6e6",
-            insertbackground="white",
-            font=("Consolas", 11), bd=0, padx=10, pady=10,
+            body, wrap="word", state="disabled", bg=UI_FIELD, fg=UI_TEXT,
+            selectbackground=UI_ACCENT, selectforeground=UI_TEXT,
+            font=("Consolas", 11), bd=0, padx=pad, pady=pad, takefocus=True,
+            highlightbackground=UI_FIELD, highlightcolor=UI_FOCUS,
         )
-        sb = tk.Scrollbar(text_frame, command=self._on_sb_command)
-        self._sb = sb
-        # 只同步滑块位置，不在回调里触发加载（避免 yscrollcommand 自触发循环）
-        self.text.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
+        self._sb = tk.Scrollbar(body, command=self._on_sb_command)
+        self.text.configure(yscrollcommand=self._sb.set)
+        self._sb.pack(side="right", fill="y")
         self.text.pack(side="left", fill="both", expand=True)
-
-        # 主动动作才拉新：滑轮 / PgUp / ↑ / Home / Ctrl+Home / 拖滑块
+        self._empty = _label(body, color=UI_MUTED, size=11)
         self.text.bind("<MouseWheel>", self._on_mouse_wheel, add="+")
-        self.text.bind("<Button-4>", lambda e: self._maybe_load_older_from_action(), add="+")
-        for k in ("<Prior>", "<Up>", "<Home>", "<Control-Home>", "<KeyPress-Up>", "<KeyPress-Prior>"):
-            self.text.bind(k, self._on_key_scroll_up, add="+")
-
-        self.text.tag_configure("clip", foreground="#ffd93d")
-        # 特殊键标签（[*Tab] [*Shift+X] [*↑] [*Ctrl+C] 等，含后接 *N）：置灰，复制时剪除
-        self.text.tag_configure("special", foreground="#555555")
-        # 复制拦截：拖选任意区域，但 Ctrl+C / 右键复制 时剥除 special 部分
-        self.text.bind("<Control-c>", self._on_copy)
-        self.text.bind("<Control-C>", self._on_copy)
-        self.text.bind("<Control-Insert>", self._on_copy)
-        # <<Copy>> 事件可能由右键菜单触发
-        self.text.bind("<<Copy>>", self._on_copy)
-        self.text.bind("<Escape>", lambda e: self._close())
+        for key in ("<Prior>", "<Up>", "<Home>", "<Control-Home>"):
+            self.text.bind(key, self._on_key_scroll_up, add="+")
+        self.text.tag_configure("clip", foreground="#ffda7a")
+        self.text.tag_configure("special", foreground="#9caabc")
+        for key in ("<Control-c>", "<Control-C>", "<Control-Insert>", "<<Copy>>"):
+            self.text.bind(key, self._on_copy)
         self.win.bind("<Escape>", lambda e: self._close())
         self.win.protocol("WM_DELETE_WINDOW", self._close)
-
-        self._reload()
-
-        # 语言切换监听：重上标题/按钮/下拉/计数
+        for label in (self.count_label, self._scope, self._privacy_label):
+            label.bind("<Configure>", lambda e: e.widget.config(wraplength=max(80, e.width-5)))
         self._lang_listener = self._refresh_lang
         register_lang_listener(self._lang_listener)
+        self._refresh_lang()
 
-        # 抢焦点
-        try:
-            self.win.after(30, self.win.focus_force)
-        except Exception:
-            pass
-
-    # ---------- 分段加载核心 ----------
     def _apply_tags_range(self, start_index, end_index):
         """给 Text 里 [start_index, end_index) 区间打 clip / special 高亮标签。"""
         body = self.text.get(start_index, end_index)
@@ -1947,278 +2431,109 @@ class KeyLogViewer:
             self.text.tag_add("special", s, e)
 
     def _update_count_label(self):
-        loaded_recs = len(self._recs)
-        # 已加载字符数
-        try:
-            loaded_chars = int(self.text.count("1.0", "end-1c", "chars")[0])
-        except Exception:
-            loaded_chars = 0
-        if not self._has_older:
-            self.count_label.config(
-                text=t("count_full", total=loaded_recs, chars=loaded_chars),
-                fg="#aaaaaa",
-            )
+        self._message_job = None
+        loaded = len(self._recs)
+        chars = self.text.count("1.0", "end-1c", "chars")
+        label = t("count_paged" if self._has_older else "count_full",
+                  loaded=loaded, total=loaded, chars=chars[0] if chars else 0)
+        self.count_label.config(text=label, fg=UI_MUTED)
+
+    def _refresh_status(self):
+        self._privacy_label.config(text=_privacy_status(self.store))
+        if not self._loading and not self._recs and not self._read_error:
+            disabled = not (self.store.keylog_enabled or self.store.clipboard_enabled)
+            self._empty.config(text=t("history_empty_off" if disabled else "history_empty"))
+            self._empty.place(relx=.5, rely=.5, anchor="center")
         else:
-            self.count_label.config(
-                text=t("count_paged", loaded=loaded_recs, chars=loaded_chars),
-                fg="#aaaaaa",
-            )
+            self._empty.place_forget()
 
     def _reload(self):
-        """全量重建（刷新按钮 / 清空 / 切换保留天数时调用）。
-        recs 从磁盘慢（可能十上 MB），放后台线程读，完了回主线程插 Text。
-        只装尾部 KEYLOG_INITIAL_CHARS 字符。"""
-        # 先拉一个加载代 token，干掉旧回调（避免快速连点刷新/切天数时旧线程追到新 UI）
-        gen = getattr(self, "_reload_gen", 0) + 1
-        self._reload_gen = gen
-        # 上锁、清空 Text，先在 count_label 上提示加载中
+        self._reload_gen += 1
+        self._read_error = False
+        self._recs = []
+        self._has_older = False
+        self._before_offset = None
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.configure(state="disabled")
+        self._read_page(KEYLOG_INITIAL_CHARS, initial=True)
+
+    def _load_older(self, target_chars=KEYLOG_CHUNK_CHARS):
+        if not self._loading and self._has_older:
+            self._read_page(target_chars, initial=False)
+
+    def _read_page(self, target_chars, initial):
         self._loading = True
-        try:
+        self._refresh_status()
+        self._message(t("loading"))
+        self._btn_copy.configure(state="disabled")
+        self._btn_clear.configure(state="disabled")
+        generation, end = self._reload_gen, self._before_offset
+        result = queue.SimpleQueue()
+
+        def read():
+            try:
+                result.put(self.store.load_page_before(end, target_chars))
+            except (OSError, ValueError, TypeError, AttributeError):
+                result.put(None)
+
+        def finish():
+            if generation != self._reload_gen:
+                return
+            try:
+                page = result.get_nowait()
+            except queue.Empty:
+                self.win.after(20, finish)
+                return
+            self._loading = False
+            self._read_error = page is None
+            just_cleared, self._after_clear = self._after_clear, False
+            self._btn_copy.configure(state="normal")
+            self._btn_clear.configure(state="normal")
+            if self._read_error:
+                self._btn_copy.configure(state="disabled")
+                self._message(t("read_failed"), error=True)
+                return
+            recs, self._before_offset, self._has_older = page
+            segment = KeyLogStore.format_records(recs)
             self.text.configure(state="normal")
-            self.text.delete("1.0", "end")
-        except Exception:
-            pass
-        try:
-            self.count_label.config(text=t("loading"))
-        except Exception:
-            pass
-
-        def _worker():
             try:
-                recs, before, has_older = self.store.load_page_before(
-                    end_offset=None,
-                    target_chars=KEYLOG_INITIAL_CHARS,
-                )
-            except Exception:
-                recs, before, has_older = [], 0, False
-            def _apply():
-                # 旧代回调：已被新 _reload 覆盖
-                if getattr(self, "_reload_gen", 0) != gen:
-                    return
-                try:
-                    if not self.win.winfo_exists():
-                        return
-                except Exception:
-                    return
-                self._recs = recs
-                self._before_offset = before
-                self._has_older = has_older
-                try:
-                    segment = KeyLogStore.format_records(recs)
-                    self.text.configure(state="normal")
-                    self.text.insert("end", segment)
-                    self._apply_tags_range("1.0", "end-1c")
-                finally:
-                    self._loading = False
+                if not initial:
+                    self.text.mark_set("older_anchor", "@0,0")
+                self.text.insert("1.0", segment)
+                self._apply_tags_range("1.0", f"1.0+{len(segment)}c")
+                if initial:
+                    self.text.see("end")
+                else:
+                    self.text.yview("older_anchor linestart")
+                    self.text.mark_unset("older_anchor")
+            finally:
+                self.text.configure(state="disabled")
+            self._recs = recs + self._recs
+            self._refresh_status()
+            self._update_count_label()
+            if just_cleared:
+                self._message(t("clear_ok"), temporary=True)
 
-                def _pin_bottom():
-                    try:
-                        if not self.win.winfo_exists():
-                            return
-                        self.text.yview_moveto(1.0)
-                        self.text.see("end")
-                    except Exception:
-                        pass
-                try:
-                    self.win.update_idletasks()
-                    _pin_bottom()
-                    self.win.after(30, _pin_bottom)
-                except Exception:
-                    pass
-                self._update_count_label()
+        threading.Thread(target=read, daemon=True).start()
+        self.win.after(15, finish)
 
-            try:
-                self.win.after(0, _apply)
-            except Exception:
-                pass
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_autostart_toggle(self):
-        """开机自启(管理员)：与普通档互斥。"""
-        if self._autostart_var.get() == 1:
-            # 先卸载普通档（若存在）
-            if autostart_exists(privileged=False):
-                autostart_remove(privileged=False)
-            try:
-                self._autostart_user_var.set(0)
-            except Exception:
-                pass
-            # 已经是管理员 + 任务已存在：什么都不用做
-            if is_admin() and autostart_exists(privileged=True):
-                return
-            # 已经是管理员 但任务不在 → 直接装不需重启
-            if is_admin():
-                ok = autostart_install(privileged=True)
-                if not ok:
-                    self._autostart_var.set(0)
-                    self._toast_err(t("toast_autostart_install_fail"))
-                return
-            # 非管理员 → 弹确认框
-            self._show_autostart_confirm()
-        else:
-            # 取消勾选 → 删除任务
-            if autostart_exists(privileged=True):
-                ok = autostart_remove(privileged=True)
-                if not ok:
-                    # 删除失败可能是无权限 → 保持勾选，提示用户
-                    self._autostart_var.set(1)
-                    self._toast_err(t("toast_autostart_remove_fail"))
-
-    def _on_autostart_user_toggle(self):
-        """开机自启(普通)：与管理员档互斥。"""
-        if self._autostart_user_var.get() == 1:
-            # 先卸载管理员档（若存在）
-            if autostart_exists(privileged=True):
-                ok_rm = autostart_remove(privileged=True)
-                if not ok_rm:
-                    # 无权限删除管理员档（当前是普通用户） → 保持原状态
-                    self._autostart_user_var.set(0)
-                    self._toast_err(t("toast_autostart_remove_fail"))
-                    return
-            try:
-                self._autostart_var.set(0)
-            except Exception:
-                pass
-            if autostart_exists(privileged=False):
-                return
-            ok = autostart_install(privileged=False)
-            if not ok:
-                self._autostart_user_var.set(0)
-                self._toast_err(t("toast_autostart_install_fail"))
-        else:
-            if autostart_exists(privileged=False):
-                ok = autostart_remove(privileged=False)
-                if not ok:
-                    self._autostart_user_var.set(1)
-                    self._toast_err(t("toast_autostart_remove_fail"))
-
-    def _show_autostart_confirm(self):
-        """弹层确认框：以管理员重启以安装开机自启。"""
-        dlg = tk.Toplevel(self.win)
-        dlg.title(t("dlg_autostart_title"))
-        dlg.configure(bg="#1e1e1e")
-        dlg.attributes("-topmost", True)
-        dlg.transient(self.win)
-        try:
-            dlg.grab_set()
-        except Exception:
-            pass
-        # 尺寸 & 居中
-        w, h = 460, 200
-        try:
-            self.win.update_idletasks()
-            px = self.win.winfo_rootx()
-            py = self.win.winfo_rooty()
-            pw = self.win.winfo_width()
-            ph = self.win.winfo_height()
-            x = px + (pw - w) // 2
-            y = py + (ph - h) // 2
-            dlg.geometry(f"{w}x{h}+{x}+{y}")
-        except Exception:
-            dlg.geometry(f"{w}x{h}")
-
-        tk.Label(
-            dlg,
-            text=t("dlg_autostart_msg"),
-            fg="#e6e6e6", bg="#1e1e1e",
-            font=("Microsoft YaHei", 10), justify="left",
-            padx=20, pady=20,
-        ).pack(fill="x", expand=False)
-
-        btn_frame = tk.Frame(dlg, bg="#1e1e1e")
-        btn_frame.pack(fill="x", padx=20, pady=(0, 16))
-
-        cancelled = {"v": True}  # 默认弹框关闭 = 取消
-
-        def do_cancel():
-            cancelled["v"] = True
-            dlg.destroy()
-
-        def do_confirm():
-            cancelled["v"] = False
-            dlg.destroy()
-
-        tk.Button(
-            btn_frame, text=t("btn_cancel"), command=do_cancel,
-            bg="#2b2b2b", fg="white", relief="flat",
-            font=("Microsoft YaHei", 10), padx=16, pady=4,
-        ).pack(side="right", padx=(6, 0))
-
-        tk.Button(
-            btn_frame, text=t("btn_confirm_admin"), command=do_confirm,
-            bg="#2d6cdf", fg="white", relief="flat",
-            font=("Microsoft YaHei", 10, "bold"), padx=16, pady=4,
-        ).pack(side="right")
-
-        dlg.protocol("WM_DELETE_WINDOW", do_cancel)
-        dlg.bind("<Escape>", lambda e: do_cancel())
-
-        # 阻塞等弹框关闭
-        self.win.wait_window(dlg)
-
-        if cancelled["v"]:
-            # 取消 / 关闭 → 取消勾选，当前面板可正常关闭
-            self._autostart_var.set(0)
-            return
-
-        # 确定 → 启动管理员重启；新进程带 --set-autostart 完成安装
-        ok = relaunch_as_admin(extra_args=["--set-autostart"])
-        if ok:
-            # UAC 已拉起新进程，退出当前普通权限实例
-            try:
-                self.win.destroy()
-            except Exception:
-                pass
-            os._exit(0)
-        else:
-            # 用户在 UAC 上点了“否” / 失败
-            self._autostart_var.set(0)
-            self._toast_err(t("toast_uac_fail"))
-
-    def _toast_err(self, msg):
-        try:
-            self.count_label.config(text=msg, fg="#ff8888")
-            self.win.after(2500, lambda: self._update_count_label())
-        except Exception:
-            pass
+    def _message(self, msg, error=False, temporary=False):
+        if self._message_job is not None:
+            self.win.after_cancel(self._message_job)
+            self._message_job = None
+        self.count_label.config(text=msg, fg=UI_ERROR if error else UI_OK)
+        if temporary:
+            self._message_job = self.win.after(2800, self._update_count_label)
 
     def _refresh_lang(self):
-        try:
-            if not self.win.winfo_exists():
-                return
-        except Exception:
-            return
-        try:
-            self.win.title(t("win_title"))
-            self._header_label.config(text=t("header_title"))
-            self._btn_reload.config(text=t("btn_reload"))
-            self._btn_copy.config(text=t("btn_copy_all"))
-            self._btn_clear.config(text=t("btn_clear"))
-            self._autostart_cb.config(text=t("cb_autostart"))
-            self._autostart_user_cb.config(text=t("cb_autostart_user"))
-            self._keylog_cb.config(text=t("cb_keylog"))
-            self._clipboard_cb.config(text=t("cb_clipboard"))
-            self._uia_cb.config(text=t("cb_uia"))
-            self._privacy_hint.config(text=t("privacy_hint"))
-            self._retention_label.config(text=t("label_retention"))
-            self._retention_var.set(f"{self.store.retention_days} {t('days_suffix')}")
-            menu = self._retention_menu["menu"]
-            menu.delete(0, "end")
-            for d in KEYLOG_RETENTION_CHOICES:
-                label = f"{d} {t('days_suffix')}"
-                menu.add_command(
-                    label=label,
-                    command=lambda v=label: (self._retention_var.set(v), self._on_retention_changed(v)),
-                )
-            self._update_count_label()
-            # 重新渲染 Text：里面的“剪贴板”/日期格式依赖 LANG
-            try:
-                self._reload()
-            except Exception:
-                pass
-        except Exception:
-            pass
+        self.win.title(t("win_title"))
+        self._header_label.config(text=t("header_title"))
+        self._btn_reload.config(text=t("btn_reload"))
+        self._btn_copy.config(text=t("btn_copy_all"))
+        self._btn_clear.config(text=t("btn_clear"))
+        self._scope.config(text=t("history_scope"))
+        self._reload()
 
     def _close(self):
         """关闭面板：先自增 generation 干掉任何后台回调，再 destroy。"""
@@ -2233,6 +2548,11 @@ class KeyLogViewer:
         self._loading = True
         try:
             self.win.destroy()
+        except Exception:
+            pass
+        try:
+            if self._app is not None and self._app._keylog_viewer is self:
+                self._app._keylog_viewer = None
         except Exception:
             pass
 
@@ -2287,51 +2607,6 @@ class KeyLogViewer:
             return
         # 使用 after_idle 而不是直接调，避免在 Tk 输入事件处理中途修改内容
         self.win.after_idle(self._load_older)
-
-    def _release_loading(self):
-        self._loading = False
-
-    def _load_older(self, target_chars=KEYLOG_CHUNK_CHARS, initial=False):
-        """Read and prepend one bounded page from disk."""
-        if self._loading or not self._has_older:
-            return
-        self._loading = True
-        end_offset = self._before_offset
-
-        def _worker():
-            recs, before, has_older = self.store.load_page_before(
-                end_offset=end_offset,
-                target_chars=target_chars,
-            )
-
-            def _apply():
-                try:
-                    if not self.win.winfo_exists():
-                        return
-                    segment = KeyLogStore.format_records(recs)
-                    if segment:
-                        anchor = "__olderload_anchor__"
-                        self.text.mark_set(anchor, "@0,0")
-                        self.text.insert("1.0", segment)
-                        self._apply_tags_range("1.0", f"1.0+{len(segment)}c")
-                        try:
-                            self.text.yview(f"{anchor} linestart")
-                        except Exception:
-                            pass
-                        self.text.mark_unset(anchor)
-                        self._recs = recs + self._recs
-                    self._before_offset = before
-                    self._has_older = has_older
-                    self._update_count_label()
-                finally:
-                    self.win.after(120, self._release_loading)
-
-            try:
-                self.win.after(0, _apply)
-            except Exception:
-                self._loading = False
-
-        threading.Thread(target=_worker, daemon=True).start()
 
     def _selection_text_without_special(self):
         """返回选区文本，剪除所有 special tag 范围里的字符。"""
@@ -2393,76 +2668,436 @@ class KeyLogViewer:
             out.append(raw[prev:])
         return "".join(out)
 
-    def _on_copy(self, event=None):
-        text = self._selection_text_without_special()
-        if text is None:
-            return  # 无选区，走默认行为
+    def _copy_body(self, text):
         try:
-            suppress_clipboard(text)
-            self.win.clipboard_clear()
-            self.win.clipboard_append(text)
-        except Exception:
-            pass
-        return "break"  # 拦截默认复制行为，避免把带 special 的原文写回
+            if not _copy_text_to_clipboard(self.win, text):
+                self._message(t("copy_empty"), temporary=True)
+                return
+        except (OSError, MemoryError, UnicodeError, tk.TclError):
+            self._message(t("copy_failed"), error=True)
+            return
+        self._message(t("sel_toast_copied", n=len(text)), temporary=True)
+
+    def _on_copy(self, event=None):
+        self._copy_body(self._selection_text_without_special())
+        return "break"
 
     def _copy_all(self):
-        """Stream all retained records into a bounded clipboard payload."""
         try:
-            body = self.store.build_copy_text(KEYLOG_COPY_MAX_CHARS)
-            suppress_clipboard(body)
-            self.win.clipboard_clear()
-            self.win.clipboard_append(body)
+            text = self.store.build_copy_text(KEYLOG_COPY_MAX_CHARS)
+        except (OSError, UnicodeError):
+            self._message(t("read_failed"), error=True)
         except ValueError:
-            self._toast_err(t("copy_too_large", limit=KEYLOG_COPY_MAX_CHARS))
-        except Exception:
-            pass
+            self._message(t("copy_too_large", limit=KEYLOG_COPY_MAX_CHARS), error=True)
+        else:
+            self._copy_body(text)
 
     def _clear_all(self):
-        import tkinter.messagebox as mb
-        ok = mb.askyesno(
-            t("dlg_clear_title"),
-            t("dlg_clear_msg"),
-            parent=self.win,
-        )
-        if not ok:
+        if not messagebox.askyesno(t("dlg_clear_title"), t("dlg_clear_msg"),
+                                   parent=self.win, default="no"):
             return
-        self.store.clear_all()
+        try:
+            self.store.clear_all()
+        except OSError:
+            self._message(t("clear_failed"), error=True)
+            return
+        self._after_clear = True
         self._reload()
 
-    def _on_retention_changed(self, val):
+
+def _validate_shortcuts(values):
+    parsed, errors, seen = {}, {}, {}
+    for name, value in values.items():
         try:
-            days = int(str(val).split()[0])
-        except Exception:
+            mods, vk, canonical = _parse_hotkey(value)
+        except ValueError:
+            errors[name] = "settings_invalid"
+            continue
+        duplicate = seen.get((mods, vk))
+        if duplicate:
+            errors[name] = errors[duplicate] = "settings_dup"
+        seen[mods, vk] = name
+        parsed[name] = canonical
+    return parsed, errors
+
+
+class SettingsWindow:
+    """Three independent settings pages with a shared draft for explicit changes."""
+
+    TABS = ("settings_general", "settings_input", "settings_autostart")
+    SHORTCUTS = ("ocr", "history", "new_text")
+
+    def __init__(self, root, store, app):
+        self.store, self._app = store, app
+        self.win = _tool_window(root, t("settings_title"), 630, 515, 455, 345)
+        self._pad = _px(self.win, 16)
+        self._page = 0
+        self._draft = {k: tk.StringVar(self.win, _display_hotkey(v))
+                       for k, v in app.settings["hotkeys"].items()}
+        self._engine = app.settings["ocr_engine"]
+        self._hotkey_entries = {}
+        self._status = {}
+        self._tabs = []
+        nav = tk.Frame(self.win, bg=UI_BG)
+        nav.pack(fill="x", padx=self._pad, pady=self._pad)
+        for idx in range(3):
+            button = _button(nav, "", lambda i=idx: self._show(i))
+            button.pack(side="left", padx=(0, 5))
+            self._tabs.append(button)
+
+        self._footer = tk.Frame(self.win, bg=UI_BG)
+        self._footer.pack(side="bottom", fill="x", padx=self._pad, pady=10)
+        self._actions = tk.Frame(self._footer, bg=UI_BG)
+        self._settings_apply = _button(self._actions, "", self._apply_general_settings, primary=True)
+        self._settings_apply.pack(side="right")
+        self._discard = _button(self._actions, "", self._reset)
+        self._discard.pack(side="right", padx=8)
+        self._retry = _button(self._footer, "", self._retry_privacy)
+        self._status_label = _label(self._footer, color=UI_OK, size=9)
+        self._status_label.pack(fill="x", expand=True)
+        self._status_label.bind("<Configure>", lambda e: self._status_label.configure(
+            wraplength=max(80, e.width - 5)))
+
+        middle = tk.Frame(self.win, bg=UI_PANEL)
+        middle.pack(fill="both", expand=True, padx=self._pad)
+        self._scroll = tk.Scrollbar(middle)
+        self._canvas = tk.Canvas(middle, bg=UI_PANEL, highlightthickness=0, bd=0,
+                                 width=1, height=1, yscrollincrement=10)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self._scroll.config(command=self._canvas.yview)
+        self._canvas.config(yscrollcommand=self._scroll.set)
+        self._body = tk.Frame(self._canvas, bg=UI_PANEL)
+        self._item = self._canvas.create_window(0, 0, anchor="nw", window=self._body)
+        self._canvas.bind("<Configure>", self._resize)
+        self._body.bind("<Configure>", self._measure)
+        self.win.bind("<MouseWheel>", self._wheel)
+        self.win.bind("<FocusIn>", self._reveal)
+        self.win.bind("<Escape>", lambda e: self._close())
+        self.win.protocol("WM_DELETE_WINDOW", self._close)
+        for var in self._draft.values():
+            var.trace_add("write", self._draft_changed)
+        self._lang_listener = self._refresh_lang
+        register_lang_listener(self._lang_listener)
+        self._refresh_lang()
+
+    def _resize(self, event):
+        self._canvas.itemconfigure(self._item, width=event.width)
+        self._reflow(event.width)
+        self._measure()
+
+    def _measure(self, event=None):
+        height = self._body.winfo_reqheight()
+        self._canvas.configure(scrollregion=(0, 0, self._canvas.winfo_width(), height))
+        if height > self._canvas.winfo_height():
+            if not self._scroll.winfo_manager():
+                self._scroll.pack(side="right", fill="y")
+        elif self._scroll.winfo_manager():
+            self._scroll.pack_forget()
+            self._canvas.yview_moveto(0)
+
+    def _wheel(self, event):
+        if self._scroll.winfo_manager():
+            self._canvas.yview_scroll(-int(event.delta / 30), "units")
+
+    def _reveal(self, event):
+        if not str(event.widget).startswith(str(self._body) + "."):
             return
-        if days not in KEYLOG_RETENTION_CHOICES:
-            return
-        self.store.set_retention_days(days)
-        self._reload()
+        y = event.widget.winfo_rooty() - self._canvas.winfo_rooty()
+        extra = y + event.widget.winfo_height() - self._canvas.winfo_height()
+        if y < 0 or extra > 0:
+            self._canvas.yview_scroll(y // 10 - 1 if y < 0 else extra // 10 + 1, "units")
 
-    # ---------- 隐私开关 ----------
-    def _on_keylog_toggle(self):
-        on = bool(self._keylog_var.get())
-        self.store.set_keylog_enabled(on)
-        self._notify_privacy_change()
+    def _show(self, page):
+        self._page = page
+        for idx, tab in enumerate(self._tabs):
+            tab.config(text=t(self.TABS[idx]), bg=UI_ACCENT if idx == page else UI_BUTTON,
+                       relief="sunken" if idx == page else "flat")
+        self._hotkey_entries.clear()
+        self._status.clear()
+        for child in self._body.winfo_children():
+            child.destroy()
+        self._actions.pack_forget()
+        self._retry.pack_forget()
+        self._message("")
+        self._canvas.yview_moveto(0)
+        if page == 0:
+            self._actions.pack(side="right", before=self._status_label)
+            self._build_general()
+        elif page == 1:
+            self._build_privacy()
+        else:
+            self._build_startup()
+        self._reflow(self._canvas.winfo_width())
+        self._draft_changed()
 
-    def _on_clipboard_toggle(self):
-        on = bool(self._clipboard_var.get())
-        self.store.set_clipboard_enabled(on)
-        self._notify_privacy_change()
+    def _message(self, text, error=False):
+        self._status_label.config(text=text, fg=UI_ERROR if error else UI_OK)
 
-    def _on_uia_toggle(self):
-        on = bool(self._uia_var.get())
-        self.store.set_uia_enabled(on)
-        self._notify_privacy_change()
+    def _refresh_lang(self):
+        self.win.title(t("settings_title"))
+        self._settings_apply.config(text=t("settings_apply"))
+        self._discard.config(text=t("discard"))
+        self._retry.config(text=t("retry"))
+        self._show(self._page)
 
-    def _notify_privacy_change(self):
-        # 向 App 回报，令托盘译 tooltip / 图标。App 不存在时静默。
+    def _paragraph(self, key, *, heading=False, color=UI_MUTED):
+        label = _label(self._body, t(key), color=UI_TEXT if heading else color,
+                       size=11 if heading else 10, bold=heading)
+        label.pack(fill="x", padx=self._pad, pady=(self._pad if heading else 8, 4))
+        label.bind("<Configure>", lambda e: label.config(wraplength=max(60, e.width - 6)))
+        return label
+
+    def _row(self, key):
+        row = tk.Frame(self._body, bg=UI_PANEL)
+        row.pack(fill="x", padx=self._pad, pady=_px(self.win, 5))
+        row.grid_columnconfigure(1, weight=1)
+        _label(row, t(key), width=13).grid(row=0, column=0, sticky="w", padx=(0, 6))
+        return row
+
+    def _option(self, row, choices, current, callback):
+        choices = dict(choices)
+        label = tk.StringVar(row, choices[current])
+        def changed(text):
+            callback(next(key for key, name in choices.items() if text == name))
+        widget = tk.OptionMenu(row, label, *choices.values(), command=changed)
+        widget._value = label
+        widget.configure(bg=UI_BUTTON, fg=UI_TEXT, activebackground="#425166",
+                         activeforeground=UI_TEXT, anchor="w", bd=0,
+                         font=(UI_FONT, 10), relief="flat", takefocus=True,
+                         highlightcolor=UI_FOCUS, highlightbackground=UI_PANEL)
+        widget["menu"].configure(bg=UI_BUTTON, fg=UI_TEXT, font=(UI_FONT, 10),
+                                 activebackground=UI_ACCENT, activeforeground=UI_TEXT)
+        widget.grid(row=0, column=1, sticky="ew")
+
+    def _build_general(self):
+        self._paragraph("settings_title", heading=True)
+        language = self._row("settings_language")
+        self._option(language, {"zh": "中文", "en": "English"}, LANG, self._change_language)
+        _label(language, t("settings_live"), color=UI_MUTED, size=9).grid(
+            row=0, column=2, padx=(10, 0))
+        self._option(self._row("settings_ocr_engine"), {
+            "auto": t("engine_auto"), "rapid": "RapidOCR", "winocr": "Windows OCR",
+        }, self._engine, self._change_engine)
+        self._paragraph("settings_hotkeys", heading=True)
+        for name in self.SHORTCUTS:
+            row = self._row("settings_hotkey_" + name)
+            field = tk.Entry(
+                row, textvariable=self._draft[name], bg=UI_FIELD, fg=UI_TEXT,
+                insertbackground=UI_TEXT, bd=0, width=10, font=("Consolas", 11),
+                relief="flat", highlightcolor=UI_FOCUS, highlightbackground="#47566b",
+                highlightthickness=1,
+            )
+            field.grid(row=0, column=1, sticky="ew", ipady=_px(self.win, 6))
+            field.bind("<Return>", lambda e: self._apply_general_settings())
+            self._hotkey_entries[name] = field
+            self._status[name] = _label(row, color=UI_MUTED, size=9)
+        self._paragraph("settings_guide")
+
+    def _reflow(self, width):
+        narrow = width < _px(self.win, 520)
+        for label in self._status.values():
+            label.grid(row=1 if narrow else 0, column=1 if narrow else 2,
+                       sticky="w", padx=(0 if narrow else 10, 0), pady=(3, 0))
+            label.config(width=0 if narrow else 21)
+
+    def _change_language(self, language):
         try:
-            app = getattr(self, "_app", None)
-            if app is not None and hasattr(app, "_on_privacy_changed"):
-                app._on_privacy_changed()
-        except Exception:
-            pass
+            set_lang(language)
+        except OSError:
+            self._refresh_lang()
+            self._message(t("save_failed"), True)
+
+    def _change_engine(self, value):
+        self._engine = value
+        self._draft_changed()
+
+    def _values(self):
+        return _validate_shortcuts({k: v.get() for k, v in self._draft.items()})
+
+    def _dirty(self):
+        parsed, errors = self._values()
+        return bool(errors or parsed != self._app.settings["hotkeys"]
+                    or self._engine != self._app.settings["ocr_engine"])
+
+    def _draft_changed(self, *_):
+        if self._page != 0:
+            return
+        dirty = self._dirty()
+        self._message(t("settings_unsaved") if dirty else "")
+        self._discard.config(state="normal" if dirty else "disabled")
+        self._settings_apply.config(state="normal" if dirty else "disabled",
+                                    bg=UI_ACCENT if dirty else UI_BUTTON)
+        self.refresh_hotkeys()
+
+    def refresh_hotkeys(self):
+        parsed, errors = self._values()
+        active = getattr(self._app, "_registered_ids", set())
+        failed = getattr(self._app, "_failed_hotkeys", {})
+        for idx, name in enumerate(self.SHORTCUTS, 1):
+            if name not in self._status:
+                continue
+            color = UI_MUTED
+            if name in errors:
+                key, color = errors[name], UI_ERROR
+            elif parsed[name] != self._app.settings["hotkeys"][name]:
+                key = "settings_changed"
+            elif idx in failed:
+                key = "settings_busy" if failed[idx] == 1409 else "settings_error"
+                color = UI_ERROR
+            elif idx in active:
+                key, color = "settings_ready", UI_OK
+            else:
+                key = "settings_wait"
+            self._status[name].config(text=t(key), fg=color)
+
+    def _reset(self):
+        self._engine = self._app.settings["ocr_engine"]
+        for name, var in self._draft.items():
+            var.set(_display_hotkey(self._app.settings["hotkeys"][name]))
+        self._show(0)
+
+    def _apply_general_settings(self):
+        parsed, errors = self._values()
+        if errors:
+            first = next(iter(errors))
+            self._hotkey_entries[first].focus_set()
+            self._message(t(errors[first]), True)
+            return
+        try:
+            self._app.apply_app_settings(parsed, self._engine)
+        except OSError:
+            self._message(t("save_failed"), True)
+            return
+        self._reset()
+        self._message(t("settings_saved"))
+
+    def _build_privacy(self):
+        self._summary = self._paragraph("settings_input", heading=True)
+        self._paragraph("privacy_hint", color="#ffdb93")
+        self._paragraph("privacy_note")
+        self._flags = {}
+        available = uia_available()
+        for field, key in (("keylog", "cb_keylog"), ("clipboard", "cb_clipboard"),
+                           ("uia", "cb_uia")):
+            value = tk.BooleanVar(self.win, getattr(self.store, field + "_enabled"))
+            check = tk.Checkbutton(
+                self._body, text=t(key), variable=value, command=lambda f=field: self._toggle(f),
+                anchor="w", bg=UI_PANEL, fg=UI_TEXT, activebackground=UI_PANEL,
+                activeforeground=UI_TEXT, selectcolor=UI_FIELD, font=(UI_FONT, 10),
+                highlightbackground=UI_PANEL, highlightcolor=UI_FOCUS,
+            )
+            check.pack(fill="x", padx=self._pad, pady=3)
+            self._flags[field] = value
+            if field == "uia" and not available and not value.get():
+                check.config(state="disabled", disabledforeground=UI_MUTED)
+        self._paragraph("ime_dep" if available else "ime_missing")
+        self._option(self._row("label_retention"),
+                     {d: f"{d} {t('days_suffix')}" for d in KEYLOG_RETENTION_CHOICES},
+                     self.store.retention_days, self._retention_changed)
+        self._privacy_message()
+
+    def _privacy_message(self, message="", error=False):
+        self._summary.config(text=_privacy_status(self.store))
+        if self.store.privacy_unsaved:
+            self._retry.pack(side="right", before=self._status_label)
+            self._message(t("privacy_unsaved"), True)
+        else:
+            self._retry.pack_forget()
+            self._message(message, error)
+
+    def _toggle(self, field):
+        var = self._flags[field]
+        failed = False
+        try:
+            getattr(self.store, "set_" + field + "_enabled")(var.get())
+        except OSError:
+            failed = True
+        var.set(getattr(self.store, field + "_enabled"))
+        self._app._on_privacy_changed()
+        if field == "uia" and not uia_available():
+            self._show(1)
+        self._privacy_message(t("save_failed" if failed else "settings_saved"), failed)
+
+    def _retry_privacy(self):
+        try:
+            self.store._save_config()
+        except OSError:
+            self._privacy_message()
+            return
+        self._privacy_message(t("settings_saved"))
+
+    def _retention_changed(self, days):
+        if days < self.store.retention_days and not messagebox.askyesno(
+            t("label_retention"), t("retention_warn", days=days), parent=self.win, default="no",
+        ):
+            self._show(1)
+            return
+        try:
+            self.store.set_retention_days(days)
+        except OSError:
+            self._show(1)
+            self._privacy_message(t("save_failed"), True)
+            return
+        if self._app._keylog_viewer is not None:
+            self._app._keylog_viewer._reload()
+        self._privacy_message(t("settings_saved"))
+
+    def _build_startup(self):
+        self._paragraph("settings_autostart", heading=True)
+        self._paragraph("start_hint")
+        normal, admin = autostart_exists(False), autostart_exists(True)
+        self._startup = tk.IntVar(self.win, -1 if normal and admin else 2 if admin else int(normal))
+        if normal and admin:
+            self._message(t("start_conflict"), True)
+        for i, key in enumerate(("start_off", "start_standard", "start_admin")):
+            tk.Radiobutton(
+                self._body, value=i, variable=self._startup, command=self._startup_change,
+                text=t(key), anchor="w", bg=UI_PANEL, fg=UI_TEXT, selectcolor=UI_FIELD,
+                activeforeground=UI_TEXT, activebackground=UI_PANEL, font=(UI_FONT, 10),
+                highlightbackground=UI_PANEL, highlightcolor=UI_FOCUS,
+            ).pack(fill="x", padx=self._pad, pady=8)
+
+    def _startup_change(self):
+        choice = self._startup.get()
+        if choice == 2 and not autostart_exists(True):
+            if not messagebox.askyesno(t("dlg_autostart_title"), t("dlg_autostart_msg"),
+                                       parent=self.win, default="no"):
+                self._show(2)
+                return
+        for privileged, value in ((True, 2), (False, 1)):
+            if choice != value and autostart_exists(privileged):
+                if not autostart_remove(privileged) and autostart_exists(privileged):
+                    self._show(2)
+                    self._message(t("toast_autostart_remove_fail"), True)
+                    return
+        if choice and not autostart_exists(choice == 2):
+            if choice == 2 and not is_admin():
+                # Existing helper exits on its own. Keep this process and unsaved documents alive.
+                ok = relaunch_as_admin(extra_args=["--set-autostart"])
+                self._show(2)
+                self._message(t("start_check" if ok else "toast_uac_fail"), not ok)
+                return
+            if not autostart_install(choice == 2):
+                self._show(2)
+                self._message(t("toast_autostart_install_fail"), True)
+                return
+        self._show(2)
+        self._message(t("settings_saved"))
+
+    def _close(self):
+        if self.store.privacy_unsaved:
+            self._show(1)
+            if not messagebox.askyesno(t("settings_title"), t("close_unsaved"), parent=self.win,
+                                       default="no"):
+                return
+        if self._dirty() and not messagebox.askyesno(
+            t("settings_title"), t("settings_discard"), parent=self.win, default="no",
+        ):
+            return
+        unregister_lang_listener(self._lang_listener)
+        self.win.destroy()
+        if self._app._settings_window is self:
+            self._app._settings_window = None
 
 
 # ============================================================
@@ -2528,16 +3163,82 @@ def _build_tray_icon_image(size=64):
 # Win32 常量
 _WM_USER = 0x0400
 _WM_TRAYICON = _WM_USER + 1
+_WM_UPDATE_HOTKEYS = _WM_USER + 2
+_WM_NULL = 0x0000
 _WM_DESTROY = 0x0002
 _WM_COMMAND = 0x0111
+_WM_TIMER = 0x0113
+_WM_POWERBROADCAST = 0x0218
 _WM_LBUTTONUP = 0x0202
 _WM_RBUTTONUP = 0x0205
 _WM_LBUTTONDBLCLK = 0x0203
 _WM_HOTKEY = 0x0312
+_WM_WTSSESSION_CHANGE = 0x02B1
+
+_PBT_APMRESUMESUSPEND = 0x0007
+_PBT_APMRESUMEAUTOMATIC = 0x0012
+_WTS_CONSOLE_CONNECT = 0x0001
+_WTS_REMOTE_CONNECT = 0x0003
+_WTS_SESSION_LOGON = 0x0005
+_WTS_SESSION_UNLOCK = 0x0008
+_NOTIFY_FOR_THIS_SESSION = 0
+_HOTKEY_RETRY_TIMER_ID = 0x415
+_HOTKEY_RETRY_INTERVAL_MS = 30_000
 
 _MOD_ALT = 0x0001
 _MOD_CONTROL = 0x0002
+_MOD_SHIFT = 0x0004
+_MOD_WIN = 0x0008
 _MOD_NOREPEAT = 0x4000
+
+
+def _parse_hotkey(value):
+    """把 ctrl+shift+f 形式转换为 (modifiers, virtual_key, canonical)。"""
+    tokens = [part.strip().lower() for part in str(value).split("+") if part.strip()]
+    if len(tokens) < 2:
+        raise ValueError("hotkey requires a modifier and one key")
+    modifier_map = {
+        "ctrl": _MOD_CONTROL, "control": _MOD_CONTROL,
+        "alt": _MOD_ALT, "shift": _MOD_SHIFT,
+        "win": _MOD_WIN, "windows": _MOD_WIN,
+    }
+    modifiers = _MOD_NOREPEAT
+    canonical_modifiers = []
+    key_token = None
+    for token in tokens:
+        if token in modifier_map:
+            modifiers |= modifier_map[token]
+            canonical = "ctrl" if token == "control" else "win" if token == "windows" else token
+            if canonical not in canonical_modifiers:
+                canonical_modifiers.append(canonical)
+        elif key_token is None:
+            key_token = token
+        else:
+            raise ValueError("hotkey has more than one main key")
+    if not canonical_modifiers or key_token is None:
+        raise ValueError("hotkey requires a modifier and one key")
+    if len(key_token) == 1 and key_token.isascii() and key_token.isalnum():
+        virtual_key = ord(key_token.upper())
+        canonical_key = key_token.lower()
+    elif key_token.startswith("f") and key_token[1:].isdigit():
+        number = int(key_token[1:])
+        if not 1 <= number <= 24:
+            raise ValueError("function key must be F1-F24")
+        virtual_key = 0x70 + number - 1
+        canonical_key = f"f{number}"
+    else:
+        raise ValueError("main key must be A-Z, 0-9, or F1-F24")
+    order = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3}
+    canonical_modifiers.sort(key=lambda item: order[item])
+    canonical = "+".join(canonical_modifiers + [canonical_key])
+    return modifiers, virtual_key, canonical
+
+
+def _display_hotkey(value):
+    canonical = _parse_hotkey(value)[2]
+    labels = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "win": "Win"}
+    parts = canonical.split("+")
+    return "+".join(labels.get(part, part.upper()) for part in parts)
 
 _NIM_ADD = 0x00000000
 _NIM_MODIFY = 0x00000001
@@ -2598,10 +3299,6 @@ class _WNDCLASSW(ctypes.Structure):
     ]
 
 
-class _POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
-
 class _MSG(ctypes.Structure):
     _fields_ = [
         ("hwnd", wt.HWND),
@@ -2609,7 +3306,7 @@ class _MSG(ctypes.Structure):
         ("wParam", wt.WPARAM),
         ("lParam", wt.LPARAM),
         ("time", wt.DWORD),
-        ("pt", _POINT),
+        ("pt", wt.POINT),
     ]
 
 
@@ -2617,8 +3314,23 @@ _user32 = ctypes.windll.user32
 _shell32 = ctypes.windll.shell32
 _gdi32 = ctypes.windll.gdi32
 _kernel32 = ctypes.windll.kernel32
+try:
+    _wtsapi32 = ctypes.windll.wtsapi32
+except Exception:
+    _wtsapi32 = None
 
 # 函数签名
+# ctypes 缓存同一个 user32 函数。OCR、工具窗口和托盘线程共用标准 POINT。
+_user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+_user32.GetCursorPos.restype = wt.BOOL
+_user32.GetMessagePos.argtypes = []
+_user32.GetMessagePos.restype = wt.DWORD
+_user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+_user32.MonitorFromPoint.restype = wt.HANDLE
+_user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(_EDITOR_MONITORINFO)]
+_user32.GetMonitorInfoW.restype = wt.BOOL
+_user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+_user32.PostMessageW.restype = wt.BOOL
 WNDPROC = ctypes.WINFUNCTYPE(
     ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM
 )
@@ -2644,6 +3356,15 @@ _user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
 _user32.RegisterHotKey.restype = wt.BOOL
 _user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
 _user32.UnregisterHotKey.restype = wt.BOOL
+_user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, ctypes.c_void_p]
+_user32.SetTimer.restype = ctypes.c_size_t
+_user32.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t]
+_user32.KillTimer.restype = wt.BOOL
+if _wtsapi32 is not None:
+    _wtsapi32.WTSRegisterSessionNotification.argtypes = [wt.HWND, wt.DWORD]
+    _wtsapi32.WTSRegisterSessionNotification.restype = wt.BOOL
+    _wtsapi32.WTSUnRegisterSessionNotification.argtypes = [wt.HWND]
+    _wtsapi32.WTSUnRegisterSessionNotification.restype = wt.BOOL
 _user32.LoadImageW.argtypes = [
     wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT,
 ]
@@ -2724,7 +3445,8 @@ class NativeTray:
     """纯 ctypes 系统托盘图标。使用 GetMessage 阻塞循环，适合在后台线程跑。"""
 
     def __init__(
-        self, tooltip, on_left_click, on_menu_items, on_quit, hotkeys=None
+        self, tooltip, on_left_click, on_menu_items, on_quit, hotkeys=None,
+        on_hotkey_status=None,
     ):
         """
         tooltip: str
@@ -2736,6 +3458,7 @@ class NativeTray:
             (text, callback, {"checked": bool})    # 带 ✓ 或 • 标记的项
         on_quit: () -> None
         hotkeys: {id: (modifiers, virtual_key, callback)}
+        on_hotkey_status: (registered_ids, failed_errors) -> None
         """
         self.tooltip = tooltip
         self.on_left_click = on_left_click
@@ -2744,6 +3467,9 @@ class NativeTray:
         self._QUIT_ID = 999
         self._hotkey_specs = dict(hotkeys or {})
         self._registered_hotkeys = {}
+        self._hotkey_errors = {}
+        self._last_hotkey_state = None
+        self._hotkey_status_cb = on_hotkey_status
         # 运行时 cmd_id → callback 映射，弹菜单时重建
         self._cmd_map = {}
 
@@ -2758,29 +3484,70 @@ class NativeTray:
 
     def _register_hotkeys(self):
         """把核心快捷键绑定到托盘窗口，由 Windows 消息循环长期持有。"""
-        self._registered_hotkeys = {}
+        self._hotkey_errors = {}
         for hotkey_id, spec in self._hotkey_specs.items():
+            hotkey_id = int(hotkey_id)
+            if hotkey_id in self._registered_hotkeys:
+                continue
             modifiers, virtual_key, callback = spec
             try:
                 if _user32.RegisterHotKey(
-                    self.hwnd, int(hotkey_id), int(modifiers), int(virtual_key)
+                    self.hwnd, hotkey_id, int(modifiers), int(virtual_key)
                 ):
-                    self._registered_hotkeys[int(hotkey_id)] = callback
-            except Exception:
-                pass
+                    self._registered_hotkeys[hotkey_id] = callback
+                else:
+                    self._hotkey_errors[hotkey_id] = ctypes.GetLastError()
+            except Exception as exc:
+                self._hotkey_errors[hotkey_id] = str(exc)
+        self._notify_hotkey_status()
         return len(self._registered_hotkeys)
 
-    def _unregister_hotkeys(self):
+    def _notify_hotkey_status(self, force=False):
+        state = (
+            tuple(sorted(self._registered_hotkeys)),
+            tuple(sorted(self._hotkey_errors.items())),
+        )
+        if not force and state == getattr(self, "_last_hotkey_state", None):
+            return
+        self._last_hotkey_state = state
+        callback = getattr(self, "_hotkey_status_cb", None)
+        if callback is not None:
+            try:
+                callback(
+                    set(self._registered_hotkeys), dict(self._hotkey_errors)
+                )
+            except Exception:
+                pass
+
+    def _recover_hotkeys(self):
+        """会话或电源状态变化后，完整释放并重新注册核心快捷键。"""
+        self._unregister_hotkeys(notify=False)
+        return self._register_hotkeys()
+
+    def _unregister_hotkeys(self, notify=True):
         for hotkey_id in tuple(self._registered_hotkeys):
             try:
                 _user32.UnregisterHotKey(self.hwnd, hotkey_id)
             except Exception:
                 pass
         self._registered_hotkeys.clear()
+        self._hotkey_errors = {}
+        if notify:
+            self._notify_hotkey_status(force=True)
 
     def set_menu(self, on_menu_items):
         """运行时更新菜单结构（例如语言切换后）。"""
         self._menu_spec = on_menu_items
+
+    def set_hotkeys(self, hotkeys):
+        """从主线程请求托盘消息线程原子替换全部热键。"""
+        self._hotkey_specs = dict(hotkeys or {})
+        self._last_hotkey_state = None
+        if self.hwnd:
+            try:
+                _user32.PostMessageW(self.hwnd, _WM_UPDATE_HOTKEYS, 0, 0)
+            except Exception:
+                pass
 
     def set_tooltip(self, tooltip):
         self.tooltip = tooltip or ""
@@ -2909,25 +3676,30 @@ class NativeTray:
         return hmenu
 
     def _show_menu(self):
-        # 重建 cmd_map，避免跨次注入旧表
-        self._cmd_map = {}
-        cid_counter = [100]
-        hmenu = self._build_menu(self._menu_spec, cid_counter)
-        # 分隔符 + 退出
-        _user32.AppendMenuW(hmenu, _MF_SEPARATOR, 0, None)
-        _user32.AppendMenuW(hmenu, _MF_STRING, self._QUIT_ID, t("tray_quit"))
+        pt = wt.POINT()
+        if not _user32.GetCursorPos(ctypes.byref(pt)):
+            # 取右键消息到达时的位置，副屏坐标可能为负。
+            pos = _user32.GetMessagePos()
+            pt.x = ctypes.c_short(pos & 0xffff).value
+            pt.y = ctypes.c_short(pos >> 16).value
 
-        # 获取鼠标位置
-        pt = _POINT()
-        _user32.GetCursorPos(ctypes.byref(pt))
-        # Windows 要求 tray menu 前先 SetForegroundWindow
-        _user32.SetForegroundWindow(self.hwnd)
-        cmd = _user32.TrackPopupMenu(
-            hmenu,
-            _TPM_LEFTALIGN | _TPM_RIGHTBUTTON | _TPM_RETURNCMD | _TPM_NONOTIFY,
-            pt.x, pt.y, 0, self.hwnd, None,
-        )
-        _user32.DestroyMenu(hmenu)
+        self._cmd_map = {}
+        hmenu = self._build_menu(self._menu_spec, [100])
+        if not hmenu:
+            return
+        try:
+            _user32.AppendMenuW(hmenu, _MF_SEPARATOR, 0, None)
+            _user32.AppendMenuW(hmenu, _MF_STRING, self._QUIT_ID, t("tray_quit"))
+            _user32.SetForegroundWindow(self.hwnd)
+            cmd = _user32.TrackPopupMenu(
+                hmenu,
+                _TPM_LEFTALIGN | _TPM_RIGHTBUTTON | _TPM_RETURNCMD | _TPM_NONOTIFY,
+                pt.x, pt.y, 0, self.hwnd, None,
+            )
+        finally:
+            _user32.DestroyMenu(hmenu)
+            # 按 Win32 通知区域菜单约定，弹出结束后让下一次右键能正常获得焦点。
+            _user32.PostMessageW(self.hwnd, _WM_NULL, 0, 0)
         if cmd == self._QUIT_ID:
             try:
                 if self._quit_cb:
@@ -2951,6 +3723,25 @@ class NativeTray:
                     _shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(self._nid))
             except Exception:
                 pass
+            self._recover_hotkeys()
+            return 0
+        if msg == _WM_TIMER and int(wparam) == _HOTKEY_RETRY_TIMER_ID:
+            if len(self._registered_hotkeys) < len(self._hotkey_specs):
+                self._register_hotkeys()
+            return 0
+        if msg == _WM_UPDATE_HOTKEYS:
+            self._recover_hotkeys()
+            return 0
+        if msg == _WM_POWERBROADCAST and int(wparam) in (
+            _PBT_APMRESUMESUSPEND, _PBT_APMRESUMEAUTOMATIC,
+        ):
+            self._recover_hotkeys()
+            return 1
+        if msg == _WM_WTSSESSION_CHANGE and int(wparam) in (
+            _WTS_CONSOLE_CONNECT, _WTS_REMOTE_CONNECT,
+            _WTS_SESSION_LOGON, _WTS_SESSION_UNLOCK,
+        ):
+            self._recover_hotkeys()
             return 0
         if msg == _WM_HOTKEY:
             callback = self._registered_hotkeys.get(int(wparam))
@@ -2983,6 +3774,20 @@ class NativeTray:
         self._register_class()
         self._create_hidden_window()
         self._register_hotkeys()
+        try:
+            _user32.SetTimer(
+                self.hwnd, _HOTKEY_RETRY_TIMER_ID,
+                _HOTKEY_RETRY_INTERVAL_MS, None,
+            )
+        except Exception:
+            pass
+        if _wtsapi32 is not None:
+            try:
+                _wtsapi32.WTSRegisterSessionNotification(
+                    self.hwnd, _NOTIFY_FOR_THIS_SESSION
+                )
+            except Exception:
+                pass
         self._add_icon(pil_image)
         self._running = True
         msg = _MSG()
@@ -2992,7 +3797,16 @@ class NativeTray:
                 break
             _user32.TranslateMessage(ctypes.byref(msg))
             _user32.DispatchMessageW(ctypes.byref(msg))
-        self._unregister_hotkeys()
+        try:
+            _user32.KillTimer(self.hwnd, _HOTKEY_RETRY_TIMER_ID)
+        except Exception:
+            pass
+        if _wtsapi32 is not None:
+            try:
+                _wtsapi32.WTSUnRegisterSessionNotification(self.hwnd)
+            except Exception:
+                pass
+        self._unregister_hotkeys(notify=False)
         self._remove_icon()
         try:
             _user32.DestroyWindow(self.hwnd)
@@ -3015,8 +3829,308 @@ class NativeTray:
 
 
 # ============================================================
+#                 区域截图选择层
+# ============================================================
+def _float_position(region, bounds, width, height, gap=8, avoid=None):
+    """Choose an absolute position, allowing the bar to exceed the selection."""
+    x, y, w, h = region
+    left, top, sw, sh = bounds
+    right, bottom = left + sw, top + sh
+    cx = max(left, min(x + (w - width) // 2, right - width))
+    cy = max(top, min(y + (h - height) // 2, bottom - height))
+    for gx, gy in ((cx, y - height - gap), (cx, y + h + gap),
+                   (x + w + gap, cy), (x - width - gap, cy)):
+        if left <= gx <= right - width and top <= gy <= bottom - height:
+            return int(gx), int(gy)
+    gy = max(top, min(y + gap, bottom - height))
+    if avoid:
+        ax, ay, aw, ah = avoid
+        if ax < cx + width and ax + aw > cx and ay < gy + height and ay + ah > gy:
+            gy = max(top, min(y + h - height - gap, bottom - height))
+    return int(cx), int(gy)
+
+
+def _position_prompt(win, region, bounds, *, centered=False):
+    win.update_idletasks()
+    width = min(bounds[2], win.winfo_reqwidth())
+    height = min(bounds[3], win.winfo_reqheight())
+    if centered and region[2] >= width + 12 and region[3] >= height + 12:
+        x = region[0] + (region[2] - width) // 2
+        y = region[1] + (region[3] - height) // 2
+    else:
+        x, y = _float_position(region, bounds, width, height)
+    _place_ocr_window(win, x, y, width, height)
+
+
+class RegionCaptureWindow:
+    def __init__(self, root, image, vx, vy, vw, vh, on_ocr, on_copy, on_close):
+        self.root = root
+        self.vx, self.vy, self.vw, self.vh = vx, vy, vw, vh
+        self._source_image = image
+        self._display_image = image
+        if image.size != (vw, vh):
+            self._display_image = image.resize((vw, vh), Image.LANCZOS)
+        self._on_ocr_callback = on_ocr
+        self._on_copy_callback = on_copy
+        self._on_close_callback = on_close
+        self._start = None
+        self._selection = None
+        self._rectangle = None
+        self._toolbar = None
+        self.alive = True
+
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        _place_ocr_window(self.win, vx, vy, vw, vh)
+        self.win.attributes("-topmost", True)
+        self.canvas = tk.Canvas(
+            self.win, width=vw, height=vh, highlightthickness=0, bd=0,
+            cursor="crosshair",
+        )
+        self.canvas.pack(fill="both", expand=True)
+        self._photo = ImageTk.PhotoImage(self._display_image, master=self.win)
+        self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Button-3>", lambda _event: self.close())
+        self.win.bind("<Escape>", lambda _event: self.close())
+        self.win.bind("<Return>", lambda e: self._run_ocr()
+                      if not isinstance(e.widget, tk.Button) else None)
+        try:
+            self.win.grab_set()
+            self.win.focus_force()
+        except Exception:
+            pass
+
+    def _destroy_toolbar(self):
+        if self._toolbar is not None:
+            try:
+                self._toolbar.destroy()
+            except Exception:
+                pass
+            self._toolbar = None
+
+    def _on_press(self, event):
+        self._destroy_toolbar()
+        self._selection = None
+        self._start = (max(0, min(self.vw, event.x)), max(0, min(self.vh, event.y)))
+        if self._rectangle is not None:
+            self.canvas.delete(self._rectangle)
+        x, y = self._start
+        self._rectangle = self.canvas.create_rectangle(
+            x, y, x, y, outline="#4a90e2", width=2, fill="",
+        )
+
+    def _on_drag(self, event):
+        if self._start is None or self._rectangle is None:
+            return
+        x = max(0, min(self.vw, event.x))
+        y = max(0, min(self.vh, event.y))
+        self.canvas.coords(self._rectangle, self._start[0], self._start[1], x, y)
+
+    def _on_release(self, event):
+        if self._start is None:
+            return
+        end_x = max(0, min(self.vw, event.x))
+        end_y = max(0, min(self.vh, event.y))
+        x1, x2 = sorted((self._start[0], end_x))
+        y1, y2 = sorted((self._start[1], end_y))
+        self._start = None
+        width, height = x2 - x1, y2 - y1
+        if width < 45 or height < 24:
+            self._selection = None
+            if self._rectangle is not None:
+                self.canvas.delete(self._rectangle)
+                self._rectangle = None
+            self._show_toolbar(hint=(end_x, end_y))
+            return
+        self._selection = (x1, y1, x2, y2)
+        self.canvas.coords(self._rectangle, x1, y1, x2, y2)
+        # 松开鼠标即进入“已确认选区”状态：改用更醒目的实线描边，
+        # 并提升到画布顶层，避免冻结截图内容掩盖选区边界。
+        self.canvas.itemconfigure(
+            self._rectangle, outline="#00c8ff", width=3, dash=(),
+        )
+        self.canvas.tag_raise(self._rectangle)
+        self._show_toolbar()
+
+    def _selection_image(self):
+        if self._selection is None:
+            return None
+        x1, y1, x2, y2 = self._selection
+        source_w, source_h = self._source_image.size
+        sx = source_w / max(1, self.vw)
+        sy = source_h / max(1, self.vh)
+        crop = self._source_image.crop((
+            round(x1 * sx), round(y1 * sy), round(x2 * sx), round(y2 * sy),
+        ))
+        target_size = (max(1, x2 - x1), max(1, y2 - y1))
+        if crop.size != target_size:
+            crop = crop.resize(target_size, Image.LANCZOS)
+        return crop
+
+    def _region(self):
+        x1, y1, x2, y2 = self._selection
+        return (self.vx + x1, self.vy + y1, x2 - x1, y2 - y1)
+
+    def _show_toolbar(self, hint=None):
+        self._destroy_toolbar()
+        toolbar = tk.Frame(self.win, bg=UI_PANEL, highlightbackground="#52667d",
+                           highlightthickness=1)
+        self._toolbar = toolbar
+        if hint:
+            region = (self.vx + hint[0], self.vy + hint[1], 1, 1)
+            _label(toolbar, t("region_too_small"), color="#ffdb93").pack(padx=12, pady=8)
+            toolbar.after(1800, self._destroy_toolbar)
+        else:
+            region = self._region()
+            for key, callback in (("region_ocr", self._run_ocr),
+                                  ("region_copy", self._copy), ("region_close", self.close)):
+                _button(toolbar, t(key), callback, primary=key == "region_ocr").pack(
+                    side="left", padx=4, pady=5)
+        toolbar.update_idletasks()
+        x, y = _float_position(region, (self.vx, self.vy, self.vw, self.vh),
+                               toolbar.winfo_reqwidth(), toolbar.winfo_reqheight())
+        toolbar.place(x=x-self.vx, y=y-self.vy)
+        toolbar.lift()
+
+    def _run_ocr(self):
+        if self._selection is None:
+            return
+        region = self._region()
+        image = self._selection_image()
+        full_image = self._display_image.copy()
+        self._destroy(notify=False)
+        self._on_ocr_callback(region, image, full_image)
+
+    def _copy(self):
+        if self._selection is None:
+            return
+        region = self._region()
+        image = self._selection_image()
+        self._destroy(notify=False)
+        self._on_copy_callback(region, image)
+
+    def _destroy(self, notify):
+        if not self.alive:
+            return
+        self.alive = False
+        self._destroy_toolbar()
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+        if notify:
+            self._on_close_callback()
+
+    def close(self):
+        self._destroy(notify=True)
+
+
+# ============================================================
+#              持久区域描边（跨 OCR/复制阶段）
+# ============================================================
+class RegionOutlineWindow:
+    """用四个窄窗口描出选区边界，不遮挡选区内部及搜索栏交互。"""
+
+    def __init__(self, root, region, color="#00c8ff", thickness=3):
+        self.root = root
+        self.region = tuple(int(value) for value in region)
+        self.color = color
+        self.thickness = max(1, int(thickness))
+        self.alive = True
+        self._edges = []
+        self._build()
+
+    def _build(self):
+        x, y, width, height = self.region
+        if width <= 0 or height <= 0:
+            self.alive = False
+            return
+        edge = min(self.thickness, width, height)
+        geometries = (
+            (width, edge, x, y),
+            (width, edge, x, y + height - edge),
+            (edge, height, x, y),
+            (edge, height, x + width - edge, y),
+        )
+        for edge_width, edge_height, edge_x, edge_y in geometries:
+            win = tk.Toplevel(self.root)
+            win.overrideredirect(True)
+            win.configure(bg=self.color)
+            win.attributes("-topmost", True)
+            try:
+                # Windows 上禁止激活，避免描边抢走搜索框焦点。
+                win.attributes("-disabled", True)
+            except Exception:
+                pass
+            _place_ocr_window(win, edge_x, edge_y, edge_width, edge_height)
+            self._edges.append(win)
+
+    def lift(self):
+        if not self.alive:
+            return
+        for edge in self._edges:
+            try:
+                edge.lift()
+            except Exception:
+                pass
+
+    def close(self):
+        if not self.alive:
+            return
+        self.alive = False
+        for edge in self._edges:
+            try:
+                edge.destroy()
+            except Exception:
+                pass
+        self._edges.clear()
+
+
+# ============================================================
 #                 主应用
 # ============================================================
+def _rapid_lines(items):
+    """Group adjacent boxes into reading rows, preserving each box's coordinates."""
+    rows = []
+    for item in sorted(items, key=lambda b: (b["cy"], b["x"])):
+        if rows:
+            first = rows[-1][0]
+            if abs(first["cy"] - item["cy"]) <= .45 * min(first["h"], item["h"]):
+                rows[-1].append(item)
+                continue
+        rows.append([item])
+    for row in rows:
+        previous = None
+        for box in sorted(row, key=lambda b: b["x"]):
+            if previous:
+                gap = box["x"] - (previous["x"] + previous["w"])
+                height = min(previous["h"], box["h"])
+                if gap > 3 * height:
+                    previous = None
+                elif gap < 0:
+                    # Some small regions produce overlapping detection boxes.
+                    # Only merge a repeated sequence with physical overlap.
+                    a, b = previous["text"], box["text"]
+                    step = box["w"] / max(1, len(b))
+                    for n in range(min(len(a), len(b), 12), 1, -1):
+                        if a[-n:] == b[:n] and -gap >= .4 * n * step:
+                            box = dict(box, text=b[n:], x=box["x"] + n * step,
+                                       w=box["w"] - n * step)
+                            break
+                    if not box["text"]:
+                        continue
+            space = previous is not None and gap > .24 * height
+            yield box, previous is None, space
+            previous = box
+
+
 class ScreenSearchApp:
     def __init__(self):
         self.root = tk.Tk()
@@ -3034,10 +4148,19 @@ class ScreenSearchApp:
         self._ocr_active_engine = None
         self._tray_icon = None
         self._tray_thread = None
+        self._last_hotkey_failure_ids = None
+        self._registered_ids = set()
+        self._failed_hotkeys = {}
         self._quit_requested = False
+        self._settings_window = None
         self._keylog_viewer = None
+        self._capture_bounds = None
+        self._region_capture = None
+        self._region_outline = None
+        self._region_toast = None
         self._text_editors = set()
         self._rapid_ocr = None            # RapidOCR 实例（启动时初始化并常驻）
+        self.settings = _load_app_settings()
 
         # 启动后台预热 RapidOCR（首次约 1-2s 加载，不阻主循环）
         if _RAPIDOCR_AVAILABLE:
@@ -3056,7 +4179,8 @@ class ScreenSearchApp:
 
         # Esc 与输入记录仍使用非阻塞键盘钩子；三个核心快捷键由托盘窗口
         # 使用 RegisterHotKey 持有，避免低级钩子线程长时间运行后失效。
-        keyboard.on_press_key(ESC_HOTKEY, self._on_esc, suppress=False)
+        # One dispatch per physical press, including when a transparent area lost focus.
+        keyboard.on_release_key(ESC_HOTKEY, self._on_esc, suppress=False)
 
         # 键盘钩子仅负责输入记录；核心快捷键不再依赖该钩子的寿命。
         self.key_hooker = KeyHooker(self.keylog_store, self)
@@ -3074,63 +4198,54 @@ class ScreenSearchApp:
 
         self.root.after(50, self._pump_events)
 
-        # 监听 overlay 发起的重新识别事件
-        self.root.bind("<<ScreenSearchRescan>>", lambda e: self._on_rescan_request())
-
     def _privacy_status_text(self):
-        parts = []
-        if self.keylog_store.keylog_enabled:
-            parts.append("K")
-        if self.keylog_store.clipboard_enabled:
-            parts.append("C")
-        if self.keylog_store.uia_enabled:
-            parts.append("IME")
-        if not parts:
-            return t("tray_status_off")
-        return t("tray_status_on", parts="+".join(parts))
+        return _privacy_status(self.keylog_store)
 
     def _compose_tray_tooltip(self):
         return t("tray_tooltip") + "\n" + self._privacy_status_text()
 
     def _on_privacy_changed(self):
-        # 刷 tray tooltip（录制状态）
+        if self._keylog_viewer is not None:
+            self._keylog_viewer._refresh_status()
         try:
             if self._tray_icon is not None:
                 self._tray_icon.set_tooltip(self._compose_tray_tooltip())
         except Exception:
             pass
 
-    def _on_rescan_request(self):
-        """overlay “重新识别”按钮触发→ 归到制作镜头，重新截屏 OCR。"""
-        # overlay 已在 _on_rescan_click 里 close；这里确保旧引用释放
-        try:
-            if self.overlay is not None and not self.overlay.alive:
-                self.overlay = None
-        except Exception:
-            self.overlay = None
-        if self._busy:
-            return
-        self._start_capture()
-
     # ---------- 事件回调 ----------
     def _on_hotkey_ocr(self):
         self.event_queue.put("toggle_ocr")
 
-    def _on_hotkey_keylog(self):
+    def _on_hotkey_history(self):
         self.event_queue.put("show_keylog")
 
     def _on_hotkey_new_text(self):
         self.event_queue.put("new_text")
 
+    def _on_native_hotkey_status(self, registered_ids, failed_errors):
+        self.event_queue.put((
+            "hotkey_status", set(registered_ids), dict(failed_errors)
+        ))
+
     def _on_esc(self, event=None):
-        if self.overlay is not None and self.overlay.alive:
-            self.event_queue.put("close_overlay")
+        target = self.overlay or self._region_capture or self._splash or self._region_toast
+        if target is not None:
+            self.event_queue.put(("escape", target))
+
+    def _dismiss_ocr(self, target):
+        if target is self.overlay and target.alive:
+            target._on_escape()
+        elif target is self._region_capture and target.alive:
+            target.close()
+        elif target is self._splash:
+            self._cancel_active_ocr()
+        elif target is self._region_toast:
+            self._close_region_toast()
+            self._close_region_outline()
 
     def _on_tray_click(self, icon=None, item=None):
         self.event_queue.put("toggle_ocr")
-
-    def _on_tray_keylog(self, icon=None, item=None):
-        self.event_queue.put("show_keylog")
 
     def _on_tray_quit(self, icon=None, item=None):
         self.event_queue.put("quit")
@@ -3141,20 +4256,67 @@ class ScreenSearchApp:
                 ev = self.event_queue.get_nowait()
                 if ev == "toggle_ocr":
                     self._toggle_ocr()
-                elif ev == "close_overlay":
-                    if self.overlay is not None and self.overlay.alive:
-                        self.overlay.close()
-                        self.overlay = None
+                elif isinstance(ev, tuple) and ev[0] == "escape":
+                    self._dismiss_ocr(ev[1])
+                elif ev == "show_settings":
+                    self._show_settings()
                 elif ev == "show_keylog":
                     self._show_keylog()
                 elif ev == "new_text":
                     self._open_new_text_document()
+                elif isinstance(ev, tuple) and ev[0] == "hotkey_status":
+                    self._handle_hotkey_status(ev[1], ev[2])
                 elif ev == "quit":
-                    self._shutdown()
-                    return
+                    if self._shutdown():
+                        return
         except queue.Empty:
             pass
         self.root.after(50, self._pump_events)
+
+    def _cancel_active_ocr(self):
+        self._ocr_generation += 1
+        if self._ocr_thread is not None and self._ocr_thread.is_alive():
+            if self._ocr_active_engine:
+                self._ocr_stuck_threads[self._ocr_active_engine] = self._ocr_thread
+        try:
+            if self._splash is not None:
+                self._splash.destroy()
+        except Exception:
+            pass
+        self._splash = None
+        self._ocr_thread = None
+        self._ocr_result = None
+        self._ocr_ctx = None
+        self._ocr_active_engine = None
+        self._busy = False
+        self._close_region_outline()
+
+    def _handle_hotkey_status(self, registered_ids, failed_errors):
+        self._registered_ids = set(registered_ids)
+        self._failed_hotkeys = dict(failed_errors)
+        if self._settings_window is not None:
+            self._settings_window.refresh_hotkeys()
+        failed_ids = tuple(sorted(failed_errors))
+        if not failed_ids:
+            self._last_hotkey_failure_ids = ()
+            return
+        if self._settings_window is not None or failed_ids == self._last_hotkey_failure_ids:
+            return
+        self._last_hotkey_failure_ids = failed_ids
+        current = self.settings.get("hotkeys", DEFAULT_APP_SETTINGS["hotkeys"])
+        labels = {
+            1: _display_hotkey(current["ocr"]),
+            2: _display_hotkey(current["history"]),
+            3: _display_hotkey(current["new_text"]),
+        }
+        messagebox.showwarning(
+            t("hotkey_register_failed_title"),
+            t(
+                "hotkey_register_failed",
+                hotkeys="\n".join(labels.get(item, str(item)) for item in failed_ids),
+            ),
+            parent=self.root,
+        )
 
     def _open_new_text_document(self):
         """打开一个独立的内置文本编辑器窗口。"""
@@ -3166,8 +4328,24 @@ class ScreenSearchApp:
         editor = TextDocumentWindow(self.root, on_closed=_on_closed)
         self._text_editors.add(editor)
 
-    def _show_keylog(self):
+    def _show_settings(self):
         # 若已存在则前置
+        if self._settings_window is not None:
+            try:
+                if self._settings_window.win.winfo_exists():
+                    self._settings_window.win.lift()
+                    try:
+                        self._settings_window.win.focus_force()
+                    except Exception:
+                        pass
+                    return
+            except Exception:
+                pass
+        self._settings_window = SettingsWindow(
+            self.root, self.keylog_store, app=self
+        )
+
+    def _show_keylog(self):
         if self._keylog_viewer is not None:
             try:
                 if self._keylog_viewer.win.winfo_exists():
@@ -3180,58 +4358,58 @@ class ScreenSearchApp:
                     return
             except Exception:
                 pass
-        self._keylog_viewer = KeyLogViewer(self.root, self.keylog_store)
-        try:
-            self._keylog_viewer._app = self
-        except Exception:
-            pass
+        self._keylog_viewer = KeyLogViewer(
+            self.root, self.keylog_store, app=self
+        )
 
-    def _build_tray_menu_spec(self, switch_lang):
+    def _hotkey_specs(self):
+        hotkeys = self.settings.get("hotkeys", DEFAULT_APP_SETTINGS["hotkeys"])
+        callbacks = {
+            "ocr": self._on_hotkey_ocr,
+            "history": self._on_hotkey_history,
+            "new_text": self._on_hotkey_new_text,
+        }
+        specs = {}
+        for hotkey_id, name in enumerate(("ocr", "history", "new_text"), 1):
+            modifiers, virtual_key, _canonical = _parse_hotkey(hotkeys[name])
+            specs[hotkey_id] = (modifiers, virtual_key, callbacks[name])
+        return specs
+
+    def apply_app_settings(self, hotkeys, ocr_engine):
+        self.settings = _save_app_settings({
+            "hotkeys": hotkeys,
+            "ocr_engine": ocr_engine,
+        })
+        if self._tray_icon is not None:
+            self._registered_ids.clear()
+            self._failed_hotkeys.clear()
+            self._tray_icon.set_hotkeys(self._hotkey_specs())
+            self._tray_icon.set_menu(self._build_tray_menu_spec())
+
+    def _build_tray_menu_spec(self, switch_lang=None):
+        del switch_lang
+        settings = getattr(self, "settings", DEFAULT_APP_SETTINGS)
+        hotkeys = settings.get("hotkeys", DEFAULT_APP_SETTINGS["hotkeys"])
         return [
-            (t("tray_ocr"), lambda: self.event_queue.put("toggle_ocr")),
-            (t("tray_keylog"), lambda: self.event_queue.put("show_keylog")),
-            (t("tray_new_text"), lambda: self.event_queue.put("new_text")),
-            (None, None),
-            (t("tray_language"), [
-                (t("tray_lang_zh"), switch_lang("zh"), {"checked": LANG == "zh"}),
-                (t("tray_lang_en"), switch_lang("en"), {"checked": LANG == "en"}),
-            ]),
+            (t("tray_ocr", hotkey=_display_hotkey(hotkeys["ocr"])), lambda: self.event_queue.put("toggle_ocr")),
+            (t("tray_history", hotkey=_display_hotkey(hotkeys["history"])), lambda: self.event_queue.put("show_keylog")),
+            (t("tray_new_text", hotkey=_display_hotkey(hotkeys["new_text"])), lambda: self.event_queue.put("new_text")),
+            (t("tray_settings"), lambda: self.event_queue.put("show_settings")),
         ]
 
     def _start_tray(self):
         image = _build_tray_icon_image(64)
 
-        def _switch_lang(new_lang):
-            def _do():
-                # 从托盘线程切回主线程再改 UI（Tk 不支持跨线程）
-                try:
-                    self.root.after(0, lambda: set_lang(new_lang))
-                except Exception:
-                    set_lang(new_lang)
-            return _do
-
         def _build_menu_spec():
-            return self._build_tray_menu_spec(_switch_lang)
+            return self._build_tray_menu_spec()
 
         self._tray_icon = NativeTray(
             tooltip=self._compose_tray_tooltip(),
             on_left_click=lambda: self.event_queue.put("toggle_ocr"),
             on_menu_items=_build_menu_spec(),
             on_quit=lambda: self.event_queue.put("quit"),
-            hotkeys={
-                1: (
-                    _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT,
-                    ord("F"), self._on_hotkey_ocr,
-                ),
-                2: (
-                    _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT,
-                    ord("X"), self._on_hotkey_keylog,
-                ),
-                3: (
-                    _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT,
-                    ord("N"), self._on_hotkey_new_text,
-                ),
-            },
+            hotkeys=self._hotkey_specs(),
+            on_hotkey_status=self._on_native_hotkey_status,
         )
 
         # 语言切换时→重建菜单 & tooltip
@@ -3252,17 +4430,38 @@ class ScreenSearchApp:
         self._tray_thread.start()
 
     def _shutdown(self):
+        # Cancelling any prompt keeps every editor and the event pump.
+        store = getattr(self, "keylog_store", None)
+        if store is not None and store.privacy_unsaved:
+            if not messagebox.askyesno(t("settings_title"), t("quit_unsaved"),
+                                       parent=self.root, default="no"):
+                self._show_settings()
+                self._settings_window._show(1)
+                return False
+        editors = list(self._text_editors)
+        for editor in editors:
+            if not editor._confirm_save_changes():
+                return False
         self._quit_requested = True
+        for editor in editors:
+            editor._close(confirmed=True)
         try:
             if self.overlay is not None and self.overlay.alive:
                 self.overlay.close()
         except Exception:
             pass
         try:
-            if self._splash is not None:
-                self._splash.destroy()
+            if self._region_capture is not None and self._region_capture.alive:
+                self._region_capture.close()
         except Exception:
             pass
+        try:
+            if self._splash is not None:
+                self._cancel_active_ocr()
+        except Exception:
+            pass
+        self._close_region_outline()
+        self._close_region_toast()
         try:
             self.clip_watcher.stop()
         except Exception:
@@ -3285,17 +4484,94 @@ class ScreenSearchApp:
         except Exception:
             pass
 
-    # ---------- OCR 主流程（沿用原逻辑） ----------
+        return True
+
+    # ---------- OCR 主流程 ----------
     def _toggle_ocr(self):
         if self._busy:
+            if self._region_capture is not None and self._region_capture.alive:
+                self._region_capture.close()
             return
         if self.overlay is not None and self.overlay.alive:
             self.overlay.close()
             self.overlay = None
-            return
         self._start_capture()
 
     def _start_capture(self):
+        """冻结鼠标所在显示器并进入十字光标框选。"""
+        self._busy = True
+        self._close_region_outline()
+        self._close_region_toast()
+        try:
+            left, top, right, bottom = _monitor_bounds_at_cursor()
+            vx, vy = left, top
+            vw, vh = right - left, bottom - top
+            self._capture_bounds = (vx, vy, vw, vh)
+            image = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
+            self._region_capture = RegionCaptureWindow(
+                self.root, image, vx, vy, vw, vh,
+                on_ocr=self._on_region_ocr,
+                on_copy=self._on_region_copy,
+                on_close=self._on_region_close,
+            )
+        except Exception as exc:
+            self._busy = False
+            self._region_capture = None
+            self._toast(t("ocr_screencap_fail", err=exc))
+
+    def _on_region_close(self):
+        self._region_capture = None
+        self._busy = False
+
+    def _on_region_copy(self, region, image):
+        self._region_capture = None
+        self._busy = False
+        self._show_region_outline(region)
+        try:
+            _copy_image_to_clipboard(image, self.root)
+            self._toast(
+                t("region_copy_ok"), region=region,
+                on_close=self._close_region_outline,
+            )
+        except (OSError, MemoryError, tk.TclError):
+            self._toast(t("copy_failed"), region=region, retry=lambda: self._on_region_copy(
+                region, image), on_close=self._close_region_outline)
+
+    def _on_region_ocr(self, region, image, full_image):
+        capture = self._region_capture
+        capture_bounds = (capture.vx, capture.vy, capture.vw, capture.vh)
+        self._capture_bounds = capture_bounds
+        self._region_capture = None
+        self._busy = False
+        self._show_region_outline(region)
+        self._begin_region_ocr(region, image, full_image, capture_bounds)
+
+    def _show_region_outline(self, region):
+        self._close_region_outline()
+        try:
+            self._region_outline = RegionOutlineWindow(self.root, region)
+        except Exception:
+            self._region_outline = None
+
+    def _close_region_outline(self):
+        outline = getattr(self, "_region_outline", None)
+        self._region_outline = None
+        if outline is not None:
+            try:
+                outline.close()
+            except Exception:
+                pass
+
+    def _close_region_toast(self):
+        toast = getattr(self, "_region_toast", None)
+        self._region_toast = None
+        if toast is not None:
+            try:
+                toast.destroy()
+            except Exception:
+                pass
+
+    def _choose_ocr_engine(self):
         self._ocr_stuck_threads = {
             name: worker for name, worker in self._ocr_stuck_threads.items()
             if worker is not None and worker.is_alive()
@@ -3304,38 +4580,34 @@ class ScreenSearchApp:
             getattr(self, "_rapid_ocr", None) is not None
             and "rapid" not in self._ocr_stuck_threads
         )
-        active_engine = "rapid" if rapid_ready else "winocr"
+        preference = self.settings.get("ocr_engine", "auto")
+        if preference == "winocr":
+            active_engine = "winocr"
+        elif preference == "rapid":
+            active_engine = "rapid" if rapid_ready else "winocr"
+        else:
+            active_engine = "rapid" if rapid_ready else "winocr"
         if active_engine in self._ocr_stuck_threads:
-            self._toast(t("ocr_timeout", sec=OCR_TIMEOUT_SEC))
+            return None
+        return active_engine
+
+    def _begin_region_ocr(self, region, image, full_image, capture_bounds):
+        active_engine = self._choose_ocr_engine()
+        if active_engine is None:
+            self._toast(t("ocr_busy"), region=region, retry=self._start_capture,
+                        on_close=self._close_region_outline)
             return
         self._busy = True
-        try:
-            img = ImageGrab.grab(all_screens=True)
-        except Exception as e:
-            self._busy = False
-            self._toast(t("ocr_screencap_fail", err=e))
-            return
-
-        user32 = ctypes.windll.user32
-        vx = user32.GetSystemMetrics(76)
-        vy = user32.GetSystemMetrics(77)
-        vw = user32.GetSystemMetrics(78)
-        vh = user32.GetSystemMetrics(79)
+        vx, vy, vw, vh = capture_bounds
 
         self._splash = tk.Toplevel(self.root)
         self._splash.overrideredirect(True)
         self._splash.attributes("-topmost", True)
-        self._splash.configure(bg="#222222")
-        tk.Label(
-            self._splash, text=t("ocr_loading"),
-            fg="white", bg="#222222",
-            font=("Microsoft YaHei", 14, "bold"),
-            padx=20, pady=10,
-        ).pack()
-        self._splash.update_idletasks()
-        sw = self._splash.winfo_screenwidth()
-        sh = self._splash.winfo_screenheight()
-        self._splash.geometry(f"+{sw//2-120}+{sh//2-40}")
+        self._splash.configure(bg=UI_PANEL)
+        _label(self._splash, t("ocr_loading"), bold=True).pack(side="left", padx=14, pady=10)
+        _button(self._splash, t("btn_cancel"), self._cancel_active_ocr).pack(
+            side="right", padx=6, pady=6)
+        _position_prompt(self._splash, region, capture_bounds, centered=True)
 
         self._ocr_result = {}
         self._ocr_deadline = time.monotonic() + OCR_TIMEOUT_SEC
@@ -3344,9 +4616,9 @@ class ScreenSearchApp:
         gen = self._ocr_generation
         result = self._ocr_result
 
-        # 优先用 RapidOCR（PP-OCRv4），不可用时回退到 winocr
+        # RapidOCR 尚未就绪时使用 Windows OCR。
         engine = self._rapid_ocr if active_engine == "rapid" else None
-        rgb_img = img.convert("RGB") if engine is not None else None
+        rgb_img = image.convert("RGB") if engine is not None else None
         self._ocr_active_engine = active_engine
 
         ocr_lock = self._ocr_lock
@@ -3364,7 +4636,7 @@ class ScreenSearchApp:
                         return  # 结果已无主，丢弃
                     result["rapid"] = out
                 else:
-                    r = winocr.recognize_pil_sync(img, OCR_LANG)
+                    r = winocr.recognize_pil_sync(image, OCR_LANG)
                     if gen != self._ocr_generation:
                         return
                     result["result"] = r
@@ -3375,11 +4647,14 @@ class ScreenSearchApp:
         self._ocr_thread = threading.Thread(target=do_ocr, daemon=True)
         self._ocr_thread.start()
 
-        self._ocr_ctx = {"vx": vx, "vy": vy, "vw": vw, "vh": vh, "img": img}
-        self.root.after(30, self._poll_ocr)
+        self._ocr_ctx = {
+            "vx": vx, "vy": vy, "vw": vw, "vh": vh,
+            "img": full_image, "region": region,
+        }
+        self.root.after(30, self._poll_ocr, gen)
 
-    def _poll_ocr(self):
-        if not self._busy:
+    def _poll_ocr(self, gen):
+        if not self._busy or gen != self._ocr_generation:
             return
         if self._ocr_thread and self._ocr_thread.is_alive():
             if time.monotonic() > self._ocr_deadline:
@@ -3389,7 +4664,7 @@ class ScreenSearchApp:
                     self._ocr_stuck_threads[self._ocr_active_engine] = self._ocr_thread
                 self._finish_capture(timeout=True)
                 return
-            self.root.after(30, self._poll_ocr)
+            self.root.after(30, self._poll_ocr, gen)
             return
         self._finish_capture(timeout=False)
 
@@ -3400,18 +4675,31 @@ class ScreenSearchApp:
         except Exception:
             pass
         self._splash = None
+        capture_region = None
+        if self._ocr_ctx is not None:
+            capture_region = self._ocr_ctx.get("region")
 
         try:
             if timeout:
-                self._toast(t("ocr_timeout", sec=OCR_TIMEOUT_SEC))
+                self._toast(
+                    t("ocr_timeout", sec=OCR_TIMEOUT_SEC), region=capture_region,
+                    on_close=self._close_region_outline, retry=self._start_capture,
+                )
                 return
 
             if "error" in self._ocr_result:
-                self._toast(t("ocr_fail", err=self._ocr_result['error']))
+                self._toast(
+                    t("ocr_fail", err=self._ocr_result['error']),
+                    region=capture_region,
+                    on_close=self._close_region_outline, retry=self._start_capture,
+                )
                 return
 
             words = []
             lines_index = []
+            ctx = self._ocr_ctx or {}
+            region = ctx.get("region", (ctx.get("vx", 0), ctx.get("vy", 0), ctx.get("vw", 1), ctx.get("vh", 1)))
+            offset_x, offset_y = region[0], region[1]
 
             if "rapid" in self._ocr_result:
                 # ---- RapidOCR 输出解析 ----
@@ -3429,24 +4717,28 @@ class ScreenSearchApp:
                         y0 = min(ys); y1 = max(ys)
                         items.append({
                             "text": str(text),
-                            "x": float(x0),
-                            "y": float(y0),
+                            "x": float(x0) + offset_x,
+                            "y": float(y0) + offset_y,
                             "w": float(x1 - x0),
                             "h": float(y1 - y0),
-                            "cy": float((y0 + y1) / 2),
+                            "cy": float((y0 + y1) / 2) + offset_y,
                         })
                     except Exception:
                         continue
-                items.sort(key=lambda it: (it["cy"], it["x"]))
-
-                for line_idx, it in enumerate(items):
-                    line_chars = []
-                    line_word_ids = []
+                for it, new_row, separator in _rapid_lines(items):
+                    if new_row:
+                        lines_index.append({"text": "", "char_to_word": [], "word_ids": []})
+                    line_idx = len(lines_index) - 1
+                    line = lines_index[-1]
+                    if separator:
+                        line["text"] += " "
+                        line["char_to_word"].append(-1)
+                    line_word_ids = line["word_ids"]
                     text = it["text"]
                     n = len(text)
                     if n == 0:
                         continue
-                    # 基于行高模拟物理字宽从左端递推（不拉满 bbox）。
+                    # 按字符类型估算各字宽，再归一到检测框。
                     # 适合 RapidOCR 行 bbox 内 padding + 可能丢失的空格情景：
                     # → 只要行 bbox 左边对齐首字，后面字就能自行堆叠到正确位置，不会因行末 padding 而相对右飘。
                     line_h = max(1.0, float(it["h"]))
@@ -3464,14 +4756,7 @@ class ScreenSearchApp:
                     x_start = it["x"] + pad_x
                     avail = max(1.0, it["w"] - 2.0 * pad_x)
                     total = sum(widths) or 1.0
-                    # 只在物理宽推尼无可避免时才压缩，且下限 0.7、上限 1.2（避免离谱拉伸）
-                    if total > avail:
-                        scale = max(0.7, avail / total)
-                        widths = [w * scale for w in widths]
-                    elif total < avail * 0.6:
-                        # OCR 行 ‘可能把它粘得很长’时适当拉一点
-                        scale = min(1.2, avail / total)
-                        widths = [w * scale for w in widths]
+                    widths = [w * avail / total for w in widths]
                     # 可见 bbox 居中收缩 22%，防止小偏移时物理跨到邻字
                     VIS_SHRINK = 0.78
                     cursor = x_start
@@ -3490,17 +4775,11 @@ class ScreenSearchApp:
                             "w": vis_w,
                             "h": it["h"],
                             "line_id": line_idx,
-                            "pos_in_line": i,
+                            "pos_in_line": len(line_word_ids),
                         })
                         line_word_ids.append(word_idx)
-                        line_chars.append((ch, word_idx))
-                    line_text = "".join(c for c, _ in line_chars)
-                    char_to_word = [wi for _, wi in line_chars]
-                    lines_index.append({
-                        "text": line_text,
-                        "char_to_word": char_to_word,
-                        "word_ids": line_word_ids,
-                    })
+                        line["char_to_word"].append(word_idx)
+                    line["text"] += text
             else:
                 # ---- winocr 回退分支（原逻辑）----
                 result = self._ocr_result.get("result") or {}
@@ -3515,8 +4794,8 @@ class ScreenSearchApp:
                         word_idx = len(words)
                         words.append({
                             "text": w.get("text", ""),
-                            "x": float(br.get("x", 0)),
-                            "y": float(br.get("y", 0)),
+                            "x": float(br.get("x", 0)) + offset_x,
+                            "y": float(br.get("y", 0)) + offset_y,
                             "w": float(br.get("width", 0)),
                             "h": float(br.get("height", 0)),
                             "line_id": line_idx,
@@ -3541,15 +4820,21 @@ class ScreenSearchApp:
                     })
 
             if not words:
-                self._toast(t("ocr_no_text"))
+                self._toast(
+                    t("ocr_no_text"), region=region,
+                    on_close=self._close_region_outline, retry=self._start_capture,
+                )
                 return
 
-            ctx = self._ocr_ctx
             self.overlay = OverlayWindow(
                 self.root, words, lines_index,
                 ctx["vx"], ctx["vy"], ctx["vw"], ctx["vh"],
                 bg_image=self._ocr_ctx.get("img"),
+                region=region,
+                on_close=self._overlay_closed,
             )
+            if self._region_outline is not None:
+                self._region_outline.lift()
         finally:
             self._busy = False
             self._ocr_thread = None
@@ -3557,29 +4842,40 @@ class ScreenSearchApp:
             self._ocr_ctx = None
             self._ocr_active_engine = None
 
-    def _toast(self, text, ms=1500):
-        try:
-            top = tk.Toplevel(self.root)
-            top.overrideredirect(True)
-            top.attributes("-topmost", True)
-            top.configure(bg="#333333")
-            tk.Label(
-                top, text=text, fg="white", bg="#333333",
-                font=("Microsoft YaHei", 12), padx=20, pady=10,
-            ).pack()
-            top.update_idletasks()
-            sw = top.winfo_screenwidth()
-            sh = top.winfo_screenheight()
-            top.geometry(f"+{sw//2 - top.winfo_width()//2}+{sh//2 - top.winfo_height()//2}")
+    def _overlay_closed(self):
+        self._close_region_outline()
+        self.overlay = None
 
-            def _safe_destroy():
-                try:
-                    top.destroy()
-                except Exception:
-                    pass
-            top.after(ms, _safe_destroy)
-        except Exception:
-            pass
+    def _toast(self, text, ms=1500, region=None, on_close=None, retry=None):
+        self._close_region_toast()
+        bounds = self._capture_bounds or (0, 0, self.root.winfo_screenwidth(),
+                                          self.root.winfo_screenheight())
+        top = tk.Toplevel(self.root, bg=UI_PANEL)
+        self._region_toast = top
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+
+        def dismiss(again=False):
+            if self._region_toast is not top:
+                return
+            self._close_region_toast()
+            if on_close:
+                on_close()
+            if again:
+                self.root.after(50, lambda: retry() if not self._busy and self.overlay is None
+                                and self._region_toast is None else None)
+
+        _label(top, text, color=UI_ERROR if retry else UI_TEXT,
+               wraplength=max(140, min(400, bounds[2] - 60))).pack(padx=14, pady=10)
+        if retry:
+            row = tk.Frame(top, bg=UI_PANEL)
+            row.pack(pady=(0, 8))
+            action = "btn_rescan" if retry == self._start_capture else "retry"
+            _button(row, t(action), lambda: dismiss(True), primary=True).pack(side="left", padx=4)
+            _button(row, t("region_close"), dismiss).pack(side="left", padx=4)
+        else:
+            top.after(ms, dismiss)
+        _position_prompt(top, region or bounds, bounds, centered=True)
 
     def run(self):
         self._start_tray()
@@ -3607,10 +4903,13 @@ class ScreenSearchApp:
 
 
 # ============================================================
-#                    OverlayWindow（原样保留）
+#                    OverlayWindow（短文本、查找、连续选词）
 # ============================================================
 class OverlayWindow:
-    def __init__(self, root, words, lines_index, vx, vy, vw, vh, bg_image=None):
+    def __init__(
+        self, root, words, lines_index, vx, vy, vw, vh,
+        bg_image=None, region=None, on_close=None,
+    ):
         self.root = root
         self.words = words
         self.lines_index = lines_index
@@ -3618,6 +4917,8 @@ class OverlayWindow:
         self.vy = vy
         self.vw = vw
         self.vh = vh
+        self.region = region or (vx, vy, vw, vh)
+        self._on_close_callback = on_close
         self._bg_pil = bg_image        # 选词模式下铺的原截图（PIL Image）
         self._bg_photo = None          # ImageTk.PhotoImage 引用，避免被 GC
         self._bg_canvas_item = None    # canvas image item id
@@ -3628,7 +4929,7 @@ class OverlayWindow:
 
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
-        self.win.geometry(f"{vw}x{vh}+{vx}+{vy}")
+        _place_ocr_window(self.win, vx, vy, vw, vh)
         self.win.attributes("-topmost", True)
         try:
             self.win.attributes("-transparentcolor", TRANSPARENT_COLOR)
@@ -3642,118 +4943,135 @@ class OverlayWindow:
         )
         self.canvas.pack(fill="both", expand=True)
 
-        self.bar = tk.Frame(self.win, bg="#1e1e1e", bd=0, highlightthickness=2,
-                            highlightbackground="#4a90e2", highlightcolor="#4a90e2")
-        self.bar.place(relx=0.5, y=20, anchor="n")
-
-        # 选词模式开关（在搜索栏最左侧，替代 Shift 拖选的老逻辑）
         self._select_mode_on = False
-        self.select_btn = tk.Button(
-            self.bar, text=t("btn_select"), command=self._toggle_select_mode,
-            bg="#2b2b2b", fg="#e0e0e0",
-            activebackground="#3a3a3a", activeforeground="white",
-            bd=0, relief="flat",
-            font=("Microsoft YaHei", 10, "bold"),
-            padx=12, pady=6, cursor="hand2",
-        )
-        self.select_btn.pack(side="left", padx=(6, 4), pady=6)
+        self._short = len(lines_index) == 1
+        self._search_enabled = not self._short
+        self._sel_mode = None
+        self._sel_anchor_wid = self._sel_current_wid = None
+        self._sel_word_ids = []
+        self._sel_hit_boxes = []
+        self._sel_toast = None
+        self._previous_match = -1
+        self._bar_bounds = None
+        self._full_text = "\n".join(line["text"] for line in lines_index)
 
-        # 重新识别按钮：页面变化时手动重扫 OCR
-        self.rescan_btn = tk.Button(
-            self.bar, text=t("btn_rescan"), command=self._on_rescan_click,
-            bg="#2b2b2b", fg="#e0e0e0",
-            activebackground="#3a3a3a", activeforeground="white",
-            bd=0, relief="flat",
-            font=("Microsoft YaHei", 10, "bold"),
-            padx=12, pady=6, cursor="hand2",
-        )
-        self.rescan_btn.pack(side="left", padx=(0, 4), pady=6)
-
-        tk.Label(self.bar, text="🔍", bg="#1e1e1e", fg="#4a90e2",
-                 font=("Segoe UI Emoji", 14), padx=8).pack(side="left")
-
-        self.entry_var = tk.StringVar()
+        self.bar = tk.Frame(self.win, bg=UI_PANEL, highlightthickness=1,
+                            highlightbackground="#52667d")
+        self._actions = tk.Frame(self.bar, bg=UI_PANEL)
+        self._search = tk.Frame(self.bar, bg=UI_FIELD)
+        self.entry_var = tk.StringVar(self.win)
         self.entry = tk.Entry(
-            self.bar, textvariable=self.entry_var,
-            bg="#1e1e1e", fg="white", insertbackground="white",
-            font=("Microsoft YaHei", 13), width=32, bd=0, relief="flat",
+            self._search, textvariable=self.entry_var, width=4, bg=UI_FIELD, fg=UI_TEXT,
+            insertbackground=UI_TEXT, font=(UI_FONT, 11), relief="flat", bd=0,
+            highlightthickness=1, highlightcolor=UI_FOCUS, highlightbackground=UI_FIELD,
         )
-        self.entry.pack(side="left", padx=(0, 4), pady=8)
-        self.entry_var.trace_add("write", lambda *a: self._on_query_changed())
+        self.status = _label(self._search, color=UI_MUTED, size=9)
+        wide = self.vw >= _px(self.win, 750)
+        prev_label = "↑ " + t("btn_previous") if wide else "↑"
+        next_label = "↓ " + t("btn_next") if wide else "↓"
+        self._previous = _button(self._search, prev_label, lambda: self._jump(-1))
+        self._next = _button(self._search, next_label, lambda: self._jump(1))
+        self._next.pack(side="right", padx=(1, 0))
+        self._previous.pack(side="right")
+        self.status.pack(side="right", padx=5)
+        _label(self._search, t("btn_find"), color=UI_MUTED, size=9).pack(side="left", padx=5)
+        self.entry.pack(side="left", fill="both", expand=True, padx=(0, 3))
+        self.copy_btn = _button(self._actions, "", self._do_copy_selection, primary=True)
+        self.find_btn = _button(self._actions, t("btn_find"), self._show_find)
+        self.select_btn = _button(self._actions, t("btn_select"), self._toggle_select_mode)
+        self.close_btn = _button(self._actions, "×", self.close)
+        self._pick_hint = _label(self.bar, t("sel_drag"), color=UI_MUTED)
+        self._place_search_bar()
+        self._update_navigation()
 
-        self.status = tk.Label(
-            self.bar, text=t("overlay_zero_status"), bg="#1e1e1e", fg="#aaaaaa",
-            font=("Consolas", 11), padx=10,
-        )
-        self.status.pack(side="left")
-
-        tk.Label(
-            self.bar, text=t("overlay_hint"),
-            bg="#1e1e1e", fg="#666666", font=("Microsoft YaHei", 9), padx=10,
-        ).pack(side="left")
-
-        # 右侧 × 关闭按钮：手动关闭 overlay
-        self.close_btn = tk.Button(
-            self.bar, text="✖", command=self._on_close_click,
-            bg="#2b2b2b", fg="#e0e0e0",
-            activebackground="#c94040", activeforeground="white",
-            bd=0, relief="flat",
-            font=("Segoe UI", 11, "bold"),
-            padx=12, pady=6, cursor="hand2",
-        )
-        self.close_btn.pack(side="right", padx=(4, 6), pady=6)
-
-        self.entry.bind("<Escape>", lambda e: self._on_escape())
-        self.entry.bind("<Return>", lambda e: self._jump(+1))
-        self.entry.bind("<Shift-Return>", lambda e: self._jump(-1))
-        self.entry.bind("<F3>", lambda e: self._jump(+1))
-        self.entry.bind("<Shift-F3>", lambda e: self._jump(-1))
-        self.entry.bind("<Down>", lambda e: self._jump(+1))
-        self.entry.bind("<Up>", lambda e: self._jump(-1))
-        self.win.bind("<Escape>", lambda e: self._on_escape())
-
+        self.entry_var.trace_add("write", lambda *_: self._on_query_changed())
+        for key in ("<Return>", "<F3>", "<Down>"):
+            self.entry.bind(key, lambda e: self._jump(1))
+        for key in ("<Shift-Return>", "<Shift-F3>", "<Up>"):
+            self.entry.bind(key, lambda e: self._jump(-1))
+        self.win.bind("<Control-f>", lambda e: self._show_find())
+        for key in ("<Control-c>", "<Control-C>"):
+            self.win.bind(key, self._on_ctrl_c)
         self.canvas.bind("<Button-3>", lambda e: self.close())
-        # 文本选择（仅 Shift+左键在已识别 word 内触发）
-        # 不影响原“点空白关闭 / 点匹配框跳转”
         self.canvas.bind("<ButtonPress-1>", self._on_press)
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
-        # 选择状态
-        self._sel_mode = None             # None | "click" | "text-select"
-        self._sel_anchor_wid = None       # 文本选择起点 word id
-        self._sel_current_wid = None      # 当前终点 word id
-        self._sel_word_ids = []           # 当前选中的 word id 列表（阅读顺序）
-        self._sel_hit_boxes = []          # 选中高亮框 item ids
-        self._sel_popup = None            # 复制小窗 Toplevel
-        self._sel_toast = None            # toast label
-        self._sel_cursor_active = False   # 当前是否已将 canvas 光标改为 ibeam
-
-        # 全局 Ctrl+C：选中后按一下就复制
-        self.win.bind_all("<Control-c>", self._on_ctrl_c, add="+")
-        self.win.bind_all("<Control-C>", self._on_ctrl_c, add="+")
-
         self.win.focus_force()
-        self.entry.focus_set()
-        try:
-            hwnd = int(self.win.wm_frame(), 16) if self.win.wm_frame() else 0
-            if hwnd:
-                user32 = ctypes.windll.user32
-                cur_thread = ctypes.windll.kernel32.GetCurrentThreadId()
-                fg_hwnd = user32.GetForegroundWindow()
-                fg_thread = user32.GetWindowThreadProcessId(fg_hwnd, None)
-                if fg_thread and fg_thread != cur_thread:
-                    user32.AttachThreadInput(fg_thread, cur_thread, True)
-                    user32.BringWindowToTop(hwnd)
-                    user32.SetForegroundWindow(hwnd)
-                    user32.AttachThreadInput(fg_thread, cur_thread, False)
-                else:
-                    user32.BringWindowToTop(hwnd)
-                    user32.SetForegroundWindow(hwnd)
-        except Exception:
-            pass
-        self.win.after(30, lambda: (self.win.lift(),
-                                    self.entry.focus_force()))
-        self.win.after(120, lambda: self.entry.focus_force())
+        (self.entry if self._search_enabled else self.copy_btn).focus_set()
+
+    def _place_search_bar(self):
+        for frame in (self._actions, self._search, self._pick_hint):
+            frame.grid_forget()
+        for child in self._actions.winfo_children():
+            child.pack_forget()
+        pick = self._select_mode_on
+        show_search = self._search_enabled and not pick
+        self.select_btn.config(text=t("btn_select_exit" if pick else "btn_select"))
+        self.copy_btn.config(
+            text=t("sel_btn_copy", n=len(self._hits_to_text(self._sel_word_ids)))
+            if pick else t("btn_copy_text" if self._short else "btn_copy_full"),
+            state="disabled" if pick and not self._sel_word_ids else "normal",
+        )
+        self.close_btn.pack(side="right", padx=2)
+        self.copy_btn.pack(side="left", padx=2)
+        if not pick and not show_search:
+            self.find_btn.pack(side="left", padx=2)
+        self.select_btn.pack(side="left", padx=2)
+        self.bar.grid_columnconfigure(0, weight=1)
+        self._actions.grid(row=0, column=1, sticky="e", padx=4, pady=5)
+        self.bar.update_idletasks()
+        action_width = self._actions.winfo_reqwidth() + 12
+        if show_search or pick:
+            leading = self._search if show_search else self._pick_hint
+            leading.grid(row=0, column=0, sticky="ew", padx=5, pady=5)
+            self.bar.update_idletasks()
+            required = (max(_px(self.win, 260), leading.winfo_reqwidth() + _px(self.win, 84))
+                        if show_search else leading.winfo_reqwidth() + 14)
+            if action_width + required > self.vw - 12:
+                self._actions.grid(row=1, column=0, sticky="e", padx=4, pady=5)
+                width = max(required, action_width)
+            else:
+                width = action_width + required
+        else:
+            self._actions.grid(row=0, column=0, sticky="e", padx=4, pady=5)
+            width = action_width
+        self.bar.update_idletasks()
+        self._bar_size = min(max(1, self.vw - 4), width), self.bar.winfo_reqheight()
+        self._position_bar()
+
+    def _position_bar(self):
+        width, height = self._bar_size
+        avoid = None
+        if self._select_mode_on and self._sel_word_ids:
+            ids = self._sel_word_ids[-1:]
+        elif 0 <= self.active_index < len(self.matches):
+            ids = self.matches[self.active_index]
+        else:
+            ids = []
+        if ids:
+            first, last = self.words[ids[0]], self.words[ids[-1]]
+            avoid = (first["x"], first["y"], last["x"] + last["w"] - first["x"], first["h"])
+        x, y = _float_position(self.region, (self.vx, self.vy, self.vw, self.vh),
+                               width, height, avoid=avoid)
+        bounds = (x, y, width, height)
+        if bounds != self._bar_bounds:
+            self.bar.place(x=x-self.vx, y=y-self.vy, width=width, height=height)
+            self._bar_bounds = bounds
+        self.bar.lift()
+
+    def _show_find(self):
+        if self._select_mode_on:
+            self._exit_select_mode()
+        else:
+            self._search_enabled = True
+            self._place_search_bar()
+            self.entry.focus_set()
+        return "break"
+
+    def _update_navigation(self):
+        state = "normal" if len(self.matches) > 1 else "disabled"
+        self._previous.configure(state=state)
+        self._next.configure(state=state)
 
     def _on_query_changed(self):
         for group in self.match_boxes:
@@ -3761,11 +5079,14 @@ class OverlayWindow:
                 self.canvas.delete(item)
         self.match_boxes.clear()
         self.matches.clear()
-        self.active_index = -1
+        self.active_index = self._previous_match = -1
+        self.status.config(fg=UI_MUTED)
+        self._update_navigation()
 
         q = self.entry_var.get().strip()
         if not q:
-            self.status.config(text=t("overlay_zero_status"))
+            self.status.config(text="")
+            self._position_bar()
             return
 
         q_lower = q.lower()
@@ -3791,22 +5112,16 @@ class OverlayWindow:
                         word_ids.append(wid)
                 if word_ids:
                     self.matches.append(word_ids)
-                    self._draw_match_boxes(word_ids, active=False)
+                    self._draw_match_boxes(word_ids, active=len(self.matches) == 1)
                 start = pos + max(1, len(q_lower))
 
+        self._update_navigation()
         if self.matches:
-            self.active_index = 0
-            self._highlight_active()
+            self.active_index = self._previous_match = 0
             self.status.config(text=f"1/{len(self.matches)}")
         else:
-            self.status.config(text=t("overlay_no_match"), fg="#ff7676")
-            self.status.after(600, lambda: self._safe_status_reset())
-
-    def _safe_status_reset(self):
-        try:
-            self.status.config(fg="#aaaaaa")
-        except Exception:
-            pass
+            self.status.config(text=t("overlay_no_match"), fg=UI_ERROR)
+        self._position_bar()
 
     def _draw_match_boxes(self, word_ids, active=False):
         if not word_ids:
@@ -3829,19 +5144,22 @@ class OverlayWindow:
             x1, y1, x2, y2,
             fill="",
             outline=outline,
-            width=width,
+            width=width, tags=("match",),
         )
         self.match_boxes.append([item])
         return [item]
 
     def _highlight_active(self):
-        for group in self.match_boxes:
-            for item in group:
-                self.canvas.delete(item)
-        self.match_boxes.clear()
-        for i, word_ids in enumerate(self.matches):
-            self._draw_match_boxes(word_ids, active=(i == self.active_index))
+        for index, active in ((self._previous_match, False), (self.active_index, True)):
+            if 0 <= index < len(self.match_boxes):
+                for item in self.match_boxes[index]:
+                    self.canvas.itemconfigure(
+                        item, outline=HIGHLIGHT_ACTIVE if active else HIGHLIGHT_OUTLINE,
+                        width=2 if active else 1,
+                    )
+        self._previous_match = self.active_index
         self.status.config(text=f"{self.active_index+1}/{len(self.matches)}")
+        self._position_bar()
 
     def _jump(self, direction):
         if not self.matches:
@@ -3860,7 +5178,7 @@ class OverlayWindow:
         return "break"
 
     # ============================================================
-    #             文本选择 (Shift + 左键拖拽选词)
+    #             文本选择（选词模式下拖动）
     # ============================================================
     def _word_at(self, x, y):
         """先 canvas 坐标 (x,y) 射中的 word 索引；未命中返回 None。"""
@@ -3873,44 +5191,11 @@ class OverlayWindow:
                 return wid
         return None
 
-    def _shift_pressed(self, event):
-        # Tk event.state 位 0 = Shift（保留但当前逻辑不再依赖它）
-        try:
-            return bool(event.state & 0x0001)
-        except Exception:
-            return False
-
-    # ============================================================
-    #        选词模式开关（搜索栏左侧 ✂ 按钮）
-    # ============================================================
     def _toggle_select_mode(self):
         if self._select_mode_on:
             self._exit_select_mode()
         else:
             self._enter_select_mode()
-
-    def _on_rescan_click(self):
-        """手动重新 OCR：先退出选词模式 + 关闭当前 overlay，再让 App 重新截屏 OCR。
-        使用 root.after 避免在回调中摧毁自己时的 Tk 崩溃风险。"""
-        try:
-            root = self.root
-        except Exception:
-            root = None
-        try:
-            if self._select_mode_on:
-                self._exit_select_mode()
-        except Exception:
-            pass
-        try:
-            self.close()
-        except Exception:
-            pass
-        # 延迟到下一轮事件循环，避免重入 canvas destroy
-        if root is not None:
-            try:
-                root.after(30, lambda: root.event_generate("<<ScreenSearchRescan>>", when="tail"))
-            except Exception:
-                pass
 
     def _on_escape(self):
         # 选词模式下 Esc 只退出选词；否则关闭 overlay
@@ -3920,66 +5205,24 @@ class OverlayWindow:
         self.close()
         return "break"
 
-    def _on_close_click(self):
-        """右侧 × 按钮：无论是否在选词模式一律关闭 overlay。"""
-        try:
-            if self._select_mode_on:
-                self._exit_select_mode()
-        except Exception:
-            pass
-        try:
-            self.close()
-        except Exception:
-            pass
-
     def _enter_select_mode(self):
         self._select_mode_on = True
-        try:
-            # 按钮高亮：蓝底白字 + 文字变成“退出选词”
-            self.select_btn.config(
-                text=t("btn_select_exit"),
-                bg="#4a90e2", fg="white",
-                activebackground="#3a80d0", activeforeground="white",
-            )
-        except Exception:
-            pass
-        # 铺全屏截图背景：整个页面看着被“冻住”
+        self.canvas.itemconfigure("match", state="hidden")
         self._install_screenshot_backdrop()
-        # 搜索栏锁住：不抢焦点，避免拖拽时敲键干扰匹配
-        try:
-            self.entry.config(state="disabled")
-        except Exception:
-            pass
-        # canvas 全局 I-beam 光标，提示可选中
-        try:
-            self.canvas.config(cursor="xterm")
-            self._sel_cursor_active = True
-        except Exception:
-            pass
+        self.canvas.config(cursor="xterm")
+        self._place_search_bar()
+        self.canvas.focus_set()
 
     def _exit_select_mode(self):
         self._select_mode_on = False
-        try:
-            self.select_btn.config(
-                text=t("btn_select"),
-                bg="#2b2b2b", fg="#e0e0e0",
-                activebackground="#3a3a3a", activeforeground="white",
-            )
-        except Exception:
-            pass
-        # 接除截图背景 + 清当前选中
+        self._search_enabled = True
+        self._sel_mode = None
+        self.canvas.itemconfigure("match", state="normal")
         self._remove_screenshot_backdrop()
         self._clear_selection_visuals()
-        try:
-            self.entry.config(state="normal")
-            self.entry.focus_set()
-        except Exception:
-            pass
-        try:
-            self.canvas.config(cursor="")
-            self._sel_cursor_active = False
-        except Exception:
-            pass
+        self.canvas.config(cursor="")
+        self._place_search_bar()
+        self.entry.focus_set()
 
     def _install_screenshot_backdrop(self):
         """把 OCR 时拍的原截图铺到 canvas 最底层，作为“锁屏”背景。"""
@@ -3987,8 +5230,7 @@ class OverlayWindow:
             return
         try:
             img = self._bg_pil
-            # ImageGrab.grab(all_screens=True) 已是虚拟屏尺寸（vw×vh），
-            # 预防尺寸不符时自适应
+            # 截图应与激活时选定的显示器尺寸一致；尺寸不符时自适应。
             if img.size != (self.vw, self.vh):
                 img = img.resize((self.vw, self.vh), Image.LANCZOS)
             self._bg_photo = ImageTk.PhotoImage(img, master=self.win)
@@ -4020,24 +5262,13 @@ class OverlayWindow:
                     self._sel_current_wid = wid
                     self._update_text_selection()
             return
-        # 非拖拽：选词模式下全区光标保持 I-beam；否则默认
-        try:
-            if self._select_mode_on:
-                if not self._sel_cursor_active:
-                    self.canvas.config(cursor="xterm")
-                    self._sel_cursor_active = True
-            else:
-                if self._sel_cursor_active:
-                    self.canvas.config(cursor="")
-                    self._sel_cursor_active = False
-        except Exception:
-            pass
 
     def _on_press(self, event):
         wid = self._word_at(event.x, event.y)
         if self._select_mode_on:
             # 选词模式：拖拽选择；不关闭 overlay
             self._clear_selection_visuals()
+            self.copy_btn.config(state="disabled", text=t("sel_btn_copy", n=0))
             self._sel_mode = "text-select"
             self._sel_anchor_wid = wid  # 可能为 None，motion 会履新
             self._sel_current_wid = wid
@@ -4052,15 +5283,14 @@ class OverlayWindow:
         mode = self._sel_mode
         self._sel_mode = None
         if mode == "text-select":
-            # 拖拽结束 → 最后一次刷新选择 + 弹小窗
+            # 拖拽结束后按实际复制字数重新测量工具条。
             wid = self._word_at(event.x, event.y)
             if wid is not None:
                 if self._sel_anchor_wid is None:
                     self._sel_anchor_wid = wid
                 self._sel_current_wid = wid
                 self._update_text_selection()
-            if self._sel_word_ids:
-                self._show_copy_popup(len(self._sel_word_ids))
+            self._place_search_bar()
             return "break"
         # click 或 None → 走原 click 逻辑
         self._on_canvas_click(event)
@@ -4076,6 +5306,8 @@ class OverlayWindow:
         hits = self._selected_word_ids_in_range(self._sel_anchor_wid, self._sel_current_wid)
         self._sel_word_ids = hits
         self._draw_selection_highlight(hits)
+        self.copy_btn.config(text=t("sel_btn_copy", n=len(self._hits_to_text(hits))),
+                             state="normal" if hits else "disabled")
 
     def _hits_to_text(self, hits):
         """按阅读顺序拼回文本。
@@ -4107,18 +5339,19 @@ class OverlayWindow:
             except Exception:
                 pass
         self._sel_hit_boxes.clear()
+        # One continuous outline per row keeps the letters legible.
+        rows = {}
         for wid in hits:
-            w = self.words[wid]
-            x1 = w["x"] - self.vx - 1
-            y1 = w["y"] - self.vy - 1
-            x2 = x1 + w["w"] + 2
-            y2 = y1 + w["h"] + 2
-            # 黄色实线框——类似文本高亮
-            iid = self.canvas.create_rectangle(
-                x1, y1, x2, y2,
-                outline="#ffd93d", width=2, fill="",
-            )
-            self._sel_hit_boxes.append(iid)
+            word = self.words[wid]
+            rows.setdefault(word["line_id"], []).append(word)
+        for row in rows.values():
+            x1 = min(w["x"] for w in row) - self.vx - 2
+            y1 = min(w["y"] for w in row) - self.vy - 2
+            x2 = max(w["x"] + w["w"] for w in row) - self.vx + 2
+            y2 = max(w["y"] + w["h"] for w in row) - self.vy + 2
+            self._sel_hit_boxes.append(self.canvas.create_rectangle(
+                x1, y1, x2, y2, outline="#287ada", width=2, fill="",
+            ))
 
     def _clear_selection_visuals(self):
         for iid in self._sel_hit_boxes:
@@ -4130,144 +5363,48 @@ class OverlayWindow:
         self._sel_word_ids = []
         self._sel_anchor_wid = None
         self._sel_current_wid = None
-        if self._sel_popup is not None:
-            try:
-                self._sel_popup.destroy()
-            except Exception:
-                pass
-            self._sel_popup = None
         if self._sel_toast is not None:
-            try:
-                self._sel_toast.destroy()
-            except Exception:
-                pass
+            self._sel_toast.destroy()
             self._sel_toast = None
-
-    def _show_copy_popup(self, count):
-        """在选区右下角弹个小窗，含一个 复制 按钮。"""
-        if self._sel_popup is not None:
-            try:
-                self._sel_popup.destroy()
-            except Exception:
-                pass
-            self._sel_popup = None
-
-        # 选中所有词的包围盒 → popup 默认靠近右下
-        if not self._sel_word_ids:
-            return
-        xs2, ys2 = [], []
-        for wid in self._sel_word_ids:
-            w = self.words[wid]
-            xs2.append(w["x"] + w["w"] - self.vx)
-            ys2.append(w["y"] + w["h"] - self.vy)
-        anchor_x = max(xs2) + 6
-        anchor_y = max(ys2) + 6
-
-        pop = tk.Toplevel(self.win)
-        pop.overrideredirect(True)
-        pop.attributes("-topmost", True)
-        pop.configure(bg="#1e1e1e")
-        frm = tk.Frame(pop, bg="#1e1e1e", bd=0, highlightthickness=2,
-                       highlightbackground="#4a90e2", highlightcolor="#4a90e2")
-        frm.pack(fill="both", expand=True)
-        btn = tk.Button(
-            frm, text=t("sel_btn_copy", n=count),
-            command=self._do_copy_selection,
-            bg="#2b2b2b", fg="white", activebackground="#3a5a80",
-            activeforeground="white", bd=0, relief="flat",
-            font=("Microsoft YaHei", 10), padx=10, pady=4, cursor="hand2",
-        )
-        btn.pack(side="left", padx=(6, 2), pady=4)
-        close_btn = tk.Button(
-            frm, text=t("sel_btn_close"),
-            command=self._clear_selection_visuals,
-            bg="#2b2b2b", fg="#aaaaaa", activebackground="#444444",
-            activeforeground="white", bd=0, relief="flat",
-            font=("Consolas", 10), padx=6, pady=4, cursor="hand2",
-        )
-        close_btn.pack(side="left", padx=(0, 6), pady=4)
-
-        # 定位到虚拟屏绝对坐标
-        pop.update_idletasks()
-        pw = pop.winfo_reqwidth()
-        ph = pop.winfo_reqheight()
-        # 防出屏（左/上/右/下）
-        gx = self.vx + anchor_x
-        gy = self.vy + anchor_y
-        if gx + pw > self.vx + self.vw:
-            gx = self.vx + self.vw - pw - 4
-        if gy + ph > self.vy + self.vh:
-            gy = self.vy + min(ys2) - ph - 6  # 安到选区上方
-        if gx < self.vx:
-            gx = self.vx + 4
-        if gy < self.vy:
-            gy = self.vy + 4
-        pop.geometry(f"+{int(gx)}+{int(gy)}")
-        self._sel_popup = pop
 
     def _do_copy_selection(self):
-        text = self._hits_to_text(self._sel_word_ids)
+        text = (self._hits_to_text(self._sel_word_ids)
+                if self._select_mode_on else self._full_text)
         if not text:
-            self._show_sel_toast(t("sel_toast_empty"))
+            self._show_sel_toast(t("sel_toast_empty"), error=True)
             return
         try:
-            suppress_clipboard(text)
-            self.win.clipboard_clear()
-            self.win.clipboard_append(text)
-            # 确保写入系统剪贴板（Tk 内部还会在 destroy 时丢丁）
-            self.win.update()
-        except Exception:
-            pass
-        n = len(text)
-        self._show_sel_toast(t("sel_toast_copied", n=n))
+            _copy_text_to_clipboard(self.win, text)
+        except (OSError, MemoryError, UnicodeError, tk.TclError):
+            self._show_sel_toast(t("copy_failed"), error=True)
+            return
+        self._show_sel_toast(t("sel_toast_copied", n=len(text)))
 
     def _on_ctrl_c(self, event=None):
-        # 若搜索框正在编辑且有选中内容 → 让 Entry 自己处理（不拦截）
-        try:
-            if self.entry.selection_present():
-                return None
-        except Exception:
-            pass
-        if self._sel_word_ids:
+        if event and event.widget is self.entry and self.entry.selection_present():
+            return None
+        if not self._select_mode_on or self._sel_word_ids:
             self._do_copy_selection()
-            return "break"
-        return None
+        return "break"
 
-    def _show_sel_toast(self, message, ms=1400):
+    def _show_sel_toast(self, message, error=False):
         if self._sel_toast is not None:
-            try:
-                self._sel_toast.destroy()
-            except Exception:
-                pass
-            self._sel_toast = None
-        top = tk.Toplevel(self.win)
-        top.overrideredirect(True)
-        top.attributes("-topmost", True)
-        top.configure(bg="#1e1e1e")
-        lbl = tk.Label(
-            top, text=message,
-            bg="#1e1e1e", fg="#e0e0e0",
-            font=("Microsoft YaHei", 10),
-            padx=14, pady=6,
-            bd=0, highlightthickness=1, highlightbackground="#4a90e2",
-        )
-        lbl.pack()
-        top.update_idletasks()
-        tw = top.winfo_reqwidth()
-        th = top.winfo_reqheight()
-        gx = self.vx + (self.vw - tw) // 2
-        gy = self.vy + self.vh - th - 60
-        top.geometry(f"+{int(gx)}+{int(gy)}")
-        self._sel_toast = top
-        top.after(ms, lambda tt=top: (self._safe_destroy(tt)))
+            self._sel_toast.destroy()
+        note = tk.Label(self.win, text=message, bg=UI_PANEL, fg=UI_ERROR if error else UI_OK,
+                        padx=12, pady=7, font=(UI_FONT, 10), wraplength=self.vw-40)
+        self._sel_toast = note
+        note.update_idletasks()
+        x, y = _float_position(self._bar_bounds, (self.vx, self.vy, self.vw, self.vh),
+                               note.winfo_reqwidth(), note.winfo_reqheight(), 4)
+        note.place(x=x-self.vx, y=y-self.vy)
+        note.lift()
 
-    def _safe_destroy(self, w):
-        try:
-            w.destroy()
-        except Exception:
-            pass
-        if self._sel_toast is w:
-            self._sel_toast = None
+        def dismiss():
+            if self._sel_toast is note:
+                self._sel_toast = None
+                note.destroy()
+
+        note.after(3000 if error else 1500, dismiss)
 
     def _on_canvas_click(self, event):
         items = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
@@ -4283,13 +5420,9 @@ class OverlayWindow:
         self.close()
 
     def close(self):
+        if not self.alive:
+            return
         self.alive = False
-        # 解除全局 Ctrl+C 绑定，避免影响后续花胶
-        try:
-            self.win.unbind_all("<Control-c>")
-            self.win.unbind_all("<Control-C>")
-        except Exception:
-            pass
         # 清选择面板
         try:
             self._clear_selection_visuals()
@@ -4304,6 +5437,13 @@ class OverlayWindow:
             self.win.destroy()
         except Exception:
             pass
+        callback = self._on_close_callback
+        self._on_close_callback = None
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
 
 
 # ============================================================
@@ -4514,11 +5654,12 @@ def main():
         return
     try:
         app = ScreenSearchApp()
+        configured_hotkeys = app.settings["hotkeys"]
         print(t(
             "startup_line",
-            ocr=HOTKEY.upper(),
-            kl=KEYLOG_HOTKEY.upper(),
-            nt=NEW_TEXT_HOTKEY.upper(),
+            ocr=configured_hotkeys["ocr"].upper(),
+            history=configured_hotkeys["history"].upper(),
+            nt=configured_hotkeys["new_text"].upper(),
         ))
         try:
             app.run()

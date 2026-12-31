@@ -12,9 +12,11 @@ env/
 # 键盘/剪贴板日志 —— 绝对不能上传
 memory/keylog/log.jsonl
 memory/keylog/log.jsonl.bak-*
-# 面板开关状态 + 语言偏好 —— 每台机器独立，程序会自动创建
+# 设置/隐私状态 + 语言偏好 + 编辑器窗口状态 —— 每台机器独立，程序会自动创建
 memory/keylog/config.json
 memory/keylog/lang.json
+memory/keylog/editor.json
+memory/keylog/app.json
 memory/keylog/_diag_*.log
 memory/keylog/*.tmp
 memory/keylog/*.cleanup.*.tmp
